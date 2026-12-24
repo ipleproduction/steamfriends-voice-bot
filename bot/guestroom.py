@@ -9,12 +9,14 @@ or a role. Discord's own guest invites (create_invite(guest=True)) would keep vi
 out of the member list, but Discord refuses them for this server: 400, "Cannot create a
 guest invite for this server" (2026-12-24). The invites ask for temporary membership
 instead, which ends when the visitor goes offline unless some bot gave them a role.
+entrance.py gives none to visitors, whom came_by_link() recognises.
 
 The lobby and the rooms are excluded from the voice statistics.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
@@ -27,6 +29,7 @@ log = logging.getLogger("voicebot.guestroom")
 
 LOBBY_KEY = "guest_lobby_channel_id"
 ROOMS_KEY = "guest_rooms"  # JSON: {channel id: owner's user id}
+USES_KEY = "guest_invite_uses"  # JSON: {channel id: times its link was used}
 LOBBY_NAME = "➕ㅣ외부인 초대방"
 INVITE_SECONDS = 24 * 3600
 REASON = "외부인방"
@@ -74,6 +77,23 @@ class GuestRooms(TempRooms):
 
     def room_options(self, guild: discord.Guild) -> dict[str, Any]:
         return {"overwrites": {guild.default_role: ROOM_ACCESS}}
+
+    async def came_by_link(self, guild: discord.Guild) -> bool:
+        """Whether a guest room link was used since the last call: the member who just
+        joined is a visitor. Discord does not say which invite a member used."""
+        seen = json.loads(self.store.get_setting(USES_KEY) or "{}")
+        uses = {}
+        for channel_id in self.rooms():
+            channel, key = guild.get_channel(channel_id), str(channel_id)
+            if channel is None:
+                continue
+            try:
+                uses[key] = sum(i.uses or 0 for i in await channel.invites())
+            except discord.DiscordException:
+                log.exception("could not read the invites of room %s", channel_id)
+                uses[key] = seen.get(key, 0)
+        self.store.set_setting(USES_KEY, json.dumps(uses))
+        return any(count > seen.get(key, 0) for key, count in uses.items())
 
     async def welcome(self, member: discord.Member, room: discord.VoiceChannel) -> None:
         try:

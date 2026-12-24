@@ -16,8 +16,10 @@ from .announcer import ANNOUNCE_CHANNEL_KEY, Announcer, LookupUnavailable, Perma
 from .api import make_app
 from .callroom import CallRooms, MemberCount, RoomPanel, build_call_group
 from .config import Config
+from .entrance import Entrance, build_entrance_group
 from .guestroom import GuestRooms, build_guest_group
 from .report import Ranking, coverage_note, csv_bytes, format_duration, ranking, short_kst
+from .serverlog import ServerLog, build_log_group
 from .service import StatsService
 from .stats import MonthStats, month_of, parse_month, previous_month
 from .store import Store
@@ -101,6 +103,10 @@ class VoiceBot(discord.Client):
         intents.guilds = True
         intents.voice_states = True
         intents.members = True  # privileged: must be on in the developer portal
+        intents.message_content = True  # privileged too; for deleted messages in the log
+        intents.guild_messages = True
+        intents.guild_reactions = True
+        intents.moderation = True
         super().__init__(
             intents=intents,
             allowed_mentions=discord.AllowedMentions.none(),
@@ -134,6 +140,9 @@ class VoiceBot(discord.Client):
         self.guest_rooms = GuestRooms(self)
         self.call_rooms = CallRooms(self)
         self.member_count = MemberCount(self)
+        self.entrance = Entrance(self)
+        self.server_log = ServerLog(self)
+        self._log_task: asyncio.Task | None = None
         self._sweep_task: asyncio.Task | None = None
         self._runner: web.AppRunner | None = None
         self._tick_task: asyncio.Task | None = None
@@ -149,6 +158,8 @@ class VoiceBot(discord.Client):
             self.tree.add_command(build_guest_group(self.guest_rooms), guild=guild)
             self.tree.add_command(build_call_group(self.call_rooms, self.member_count), guild=guild)
             self.add_view(RoomPanel(self.call_rooms))
+            self.tree.add_command(build_entrance_group(self.entrance), guild=guild)
+            self.tree.add_command(build_log_group(self.server_log), guild=guild)
             if self.verifier is not None:
                 self.tree.add_command(build_verify_group(self.verifier), guild=guild)
                 self.add_view(VerifyView(self.verifier))
@@ -158,12 +169,15 @@ class VoiceBot(discord.Client):
         self._runner = runner
         log.info("API listening on %s:%s", self.cfg.api_host, self.cfg.api_port)
         self._tick_task = asyncio.create_task(self._tick_forever())
+        self._log_task = asyncio.create_task(self.server_log.run())
 
     async def close(self) -> None:
         self._closing = True
         self.tracker.shutdown()
         if self._tick_task is not None:
             self._tick_task.cancel()
+        if self._log_task is not None:
+            self._log_task.cancel()
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
@@ -329,11 +343,46 @@ class VoiceBot(discord.Client):
             return
         self.store.upsert_name(member.id, member.display_name, time.time())
         self._sync(member.guild)
+        self.server_log.on_voice(member, before, after)
         # Together, because `after` is live: a later call would read a newer channel.
         await asyncio.gather(
             self.guest_rooms.on_voice(member, before, after),
             self.call_rooms.on_voice(member, before, after),
         )
+
+    def _ours(self, guild: discord.Guild | None) -> bool:
+        return not self._closing and guild is not None and guild.id == self.cfg.guild_id
+
+    async def on_member_join(self, member: discord.Member) -> None:
+        if self._ours(member.guild):
+            self.server_log.on_join(member)
+            await self.entrance.on_join(member)
+
+    async def on_raw_member_remove(self, payload: discord.RawMemberRemoveEvent) -> None:
+        if payload.guild_id == self.cfg.guild_id and not self._closing:
+            self.server_log.on_leave(payload.user)
+
+    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
+        guild = self._guild()
+        if guild is not None and payload.guild_id == guild.id:
+            await self.entrance.on_reaction(guild, payload, add=True)
+
+    async def on_raw_reaction_remove(self, payload: discord.RawReactionActionEvent) -> None:
+        guild = self._guild()
+        if guild is not None and payload.guild_id == guild.id:
+            await self.entrance.on_reaction(guild, payload, add=False)
+
+    async def on_message_delete(self, message: discord.Message) -> None:
+        if self._ours(message.guild):
+            self.server_log.on_delete(message)
+
+    async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
+        if self._ours(after.guild):
+            self.server_log.on_edit(before, after)
+
+    async def on_audit_log_entry_create(self, entry: discord.AuditLogEntry) -> None:
+        if self._ours(entry.guild):
+            self.server_log.on_audit(entry)
 
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
         if channel.guild.id == self.cfg.guild_id:
