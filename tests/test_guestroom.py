@@ -21,6 +21,7 @@ class Channel:
     def __init__(self, guild, id, age=3600):
         self.guild, self.id, self.category = guild, id, "game"
         self.voice_states, self.sent, self.invites, self.deleted = {}, [], [], False
+        self.views = []
         self.created_at = datetime.fromtimestamp(time.time() - age, timezone.utc)
         self.mention = f"<#{id}>"
         self.delete_error = self.invite_error = None
@@ -31,8 +32,9 @@ class Channel:
         self.invites.append(kw)
         return types.SimpleNamespace(url="https://discord.gg/abc")
 
-    async def send(self, text, **kw):
+    async def send(self, text=None, view=None, **kw):
         self.sent.append(text)
+        self.views.append(view)
 
     async def delete(self, reason):
         if self.delete_error:
@@ -43,7 +45,7 @@ class Channel:
 
 class Guild:
     def __init__(self, permissions=None):
-        self.channels, self.members, self.created = {}, {}, []
+        self.channels, self.members, self.created, self.unavailable = {}, {}, [], False
         self.default_role = "everyone"
         self.me = types.SimpleNamespace(guild_permissions=permissions or discord.Permissions.all())
 
@@ -67,6 +69,7 @@ class Member:
     def __init__(self, guild, id, bot=False, move_error=None):
         self.guild, self.id, self.bot, self.move_error = guild, id, bot, move_error
         self.display_name, self.mention = f"user{id}", f"<@{id}>"
+        self.guild_permissions = discord.Permissions.none()
         guild.members[id] = self
 
     def place(self, channel):
@@ -90,7 +93,7 @@ def env(store):
     guild = Guild()
     lobby = guild.add(LOBBY)
     store.set_setting(LOBBY_KEY, str(LOBBY))
-    return GuestRooms(types.SimpleNamespace(store=store)), guild, lobby
+    return GuestRooms(types.SimpleNamespace(store=store, online=True)), guild, lobby
 
 
 async def enter(rooms, member, lobby, before=None):
@@ -207,7 +210,7 @@ async def test_failed_delete_is_retried_by_sweep(env):
 
 async def test_install_once_and_reports_missing_permissions(store):
     guild = Guild()
-    rooms = GuestRooms(types.SimpleNamespace(store=store))
+    rooms = GuestRooms(types.SimpleNamespace(store=store, online=True))
     category = types.SimpleNamespace(guild=guild)
     guild.me.guild_permissions = discord.Permissions(view_channel=True)
     assert "채널 관리" in await rooms.install(category) and guild.created == []

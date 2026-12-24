@@ -42,3 +42,37 @@ async def test_guild_outage_clears_cached_voice_states_at_parse_time(store):
     parser({"id": "42", "unavailable": True})
     assert ours._voice_states == {}
     await bot.close()
+
+
+async def test_members_who_left_during_an_outage_are_dropped(store):
+    bot = make_bot(store)
+    ours = types.SimpleNamespace(_members={1: "stays", 2: "left"})
+    bot.get_guild = lambda gid: ours if gid == 42 else None
+    data = {"id": "42", "member_count": 2, "members": [{"user": {"id": "1"}}]}
+    bot._connection.dispatch = lambda *args: None
+    bot._connection._get_create_guild = lambda data: types.SimpleNamespace(chunked=True)
+    parse = bot._connection.parsers["GUILD_CREATE"]
+    parse(data)  # incomplete list: nothing is dropped
+    assert set(ours._members) == {1, 2}
+    parse({**data, "member_count": 1})
+    assert set(ours._members) == {1}
+    await bot.close()
+
+
+async def test_nothing_is_observed_while_the_gateway_is_down(store):
+    bot = make_bot(store)
+    bot._guild = lambda: types.SimpleNamespace(id=42)
+    bot._gateway_up = False
+    bot._start_observing(fresh=True)
+    assert not bot.tracker.connected
+    await bot.close()
+
+
+async def test_a_delayed_ready_after_a_lost_connection_is_ignored(store):
+    bot = make_bot(store)
+    bot._guild = lambda: types.SimpleNamespace(id=42)
+    await bot.on_connect()
+    await bot.on_disconnect()
+    await bot.on_ready()
+    assert not bot.online and not bot.tracker.connected
+    await bot.close()
