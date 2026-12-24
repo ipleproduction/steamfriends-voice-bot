@@ -14,6 +14,7 @@ from discord import app_commands
 
 from .announcer import ANNOUNCE_CHANNEL_KEY, Announcer, LookupUnavailable, PermanentSendError
 from .api import make_app
+from .callroom import CallRooms, MemberCount, RoomPanel, build_call_group
 from .config import Config
 from .guestroom import GuestRooms, build_guest_group
 from .report import Ranking, coverage_note, csv_bytes, format_duration, ranking, short_kst
@@ -99,6 +100,7 @@ class VoiceBot(discord.Client):
         intents = discord.Intents.none()
         intents.guilds = True
         intents.voice_states = True
+        intents.members = True  # privileged: must be on in the developer portal
         super().__init__(
             intents=intents,
             allowed_mentions=discord.AllowedMentions.none(),
@@ -130,6 +132,8 @@ class VoiceBot(discord.Client):
             Verifier(self, SiteClient(cfg.site_url, cfg.site_bot_key)) if cfg.verification_enabled else None
         )
         self.guest_rooms = GuestRooms(self)
+        self.call_rooms = CallRooms(self)
+        self.member_count = MemberCount(self)
         self._sweep_task: asyncio.Task | None = None
         self._runner: web.AppRunner | None = None
         self._tick_task: asyncio.Task | None = None
@@ -143,6 +147,8 @@ class VoiceBot(discord.Client):
             guild = discord.Object(id=self.cfg.guild_id)
             self.tree.add_command(build_group(self), guild=guild)
             self.tree.add_command(build_guest_group(self.guest_rooms), guild=guild)
+            self.tree.add_command(build_call_group(self.call_rooms, self.member_count), guild=guild)
+            self.add_view(RoomPanel(self.call_rooms))
             if self.verifier is not None:
                 self.tree.add_command(build_verify_group(self.verifier), guild=guild)
                 self.add_view(VerifyView(self.verifier))
@@ -323,11 +329,17 @@ class VoiceBot(discord.Client):
             return
         self.store.upsert_name(member.id, member.display_name, time.time())
         self._sync(member.guild)
-        await self.guest_rooms.on_voice(member, before, after)
+        # Together, because `after` is live: a later call would read a newer channel.
+        await asyncio.gather(
+            self.guest_rooms.on_voice(member, before, after),
+            self.call_rooms.on_voice(member, before, after),
+        )
 
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
         if channel.guild.id == self.cfg.guild_id:
             self.guest_rooms.on_channel_delete(channel.id)
+            self.call_rooms.on_channel_delete(channel.id)
+            self.member_count.on_channel_delete(channel.id)
 
     async def on_guild_update(self, before: discord.Guild, after: discord.Guild) -> None:
         if after.id == self.cfg.guild_id and before.afk_channel != after.afk_channel:
@@ -371,10 +383,11 @@ class VoiceBot(discord.Client):
         guild = self._guild()
         if self._closing or guild is None or not self.tracker.connected:
             return
-        try:
-            await self.guest_rooms.sweep(guild)
-        except Exception:
-            log.exception("guest room sweep failed")
+        for job in (self.guest_rooms.sweep, self.call_rooms.sweep, self.member_count.refresh):
+            try:
+                await job(guild)
+            except Exception:
+                log.exception("%s failed", job.__qualname__)
 
     async def _announce_tick(self) -> None:
         # Announce only while observing: a disconnected bot sees a truncated month.
