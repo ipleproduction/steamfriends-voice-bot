@@ -60,7 +60,8 @@ API를 외부에 열려면 `tunnel.env`에 Cloudflare 터널의 `TUNNEL_TOKEN`�
 | `bot/meetup.py`, `bot/when.py` | 모임 일정, 한국어 날짜 해석 |
 | `bot/steam.py`, `bot/steamapi.py` | 스팀·에픽 카드와 알림, 외부 조회 |
 | `bot/activity.py` | 연속 기록, 순위, 미활동 알림 |
-| `bot/tts.py`, `bot/anon.py` | 채팅 읽어주기, 익명 글 |
+| `bot/tts.py`, `bot/anon.py` | 채팅 읽어주기, 익명 글(버튼, 또는 그냥 친 글을 웹후크로 바꿔 올리기) |
+| `bot/fleeting.py` | 글이 15초 뒤에 사라지는 채널 |
 | `bot/guide.py` | `/도움말` |
 | `bot/store.py` | SQLite 스키마와 쿼리 |
 | `bot/main.py` | 디스코드 이벤트, 슬래시 명령, 주기 작업 |

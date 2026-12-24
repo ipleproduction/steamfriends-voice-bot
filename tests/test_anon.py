@@ -9,7 +9,7 @@ import pytest
 
 from bot import anon as module
 from bot import ui
-from bot.anon import ADJECTIVES, ANIMALS, CHANNEL_KEY, Anon, PanelCard, PostCard, PostForm, previews, quote_of, safe_text
+from bot.anon import ADJECTIVES, ANIMALS, CHANNELS_KEY, Anon, PanelCard, PostCard, PostForm, previews, quote_of, safe_text
 
 from .conftest import kst
 from .test_tts import Press, Response, http_error
@@ -52,7 +52,7 @@ class AnonPress(Press):
 def env(store):
     channels = {5: Channel(5), 6: Channel(6)}
     anon = Anon(types.SimpleNamespace(store=store, get_channel=channels.get))
-    store.set_setting(CHANNEL_KEY, "5")
+    store.set_setting(CHANNELS_KEY, '{"5": null}')
     return anon, channels[5], channels[6]
 
 
@@ -60,7 +60,7 @@ def posted(card) -> types.SimpleNamespace:
     """The card as Discord sends it back with a button press."""
     from discord.components import _component_factory
 
-    return types.SimpleNamespace(components=[_component_factory(c) for c in card.to_components()])
+    return types.SimpleNamespace(webhook_id=None, components=[_component_factory(c) for c in card.to_components()])
 
 
 async def test_posting(env):
@@ -69,7 +69,7 @@ async def test_posting(env):
     await anon.submit(press, "안녕 @everyone\n\n\n\n**굵게**", "")
     texts = str(channel.sent[0].to_components())
     assert "@everyone" not in texts and "**굵게**" not in texts
-    assert anon.nickname(USER) in texts and anon.nickname(USER) in press.said[0]
+    assert anon.nickname(USER, 5) in texts and anon.nickname(USER, 5) in press.said[0]
     assert "anon:reply" in texts and "anon:write" in texts
 
 
@@ -82,7 +82,7 @@ async def test_the_writer_is_stored_and_logged_nowhere(env, store, caplog):
         await anon.submit(AnonPress(channel, 987654321098765432), "실패", "")
     assert refusal.value.__suppress_context__
     dump = "\n".join(store.conn.iterdump())
-    for secret in (str(USER), "987654321098765432", "비밀 이야기", anon.nickname(USER)):
+    for secret in (str(USER), "987654321098765432", "비밀 이야기", anon.nickname(USER, 5)):
         assert secret not in dump and secret not in caplog.text
     assert str(USER) not in str(channel.sent[0].to_components())
 
@@ -143,17 +143,17 @@ async def test_reply_quotes_the_first_line(env):
     assert f"> {form.quote}" in str(channel.sent[0].to_components()).replace("\\\\", "\\")
     long = quote_of(posted(PostCard(anon, "🦊 졸린 여우", "_" * 1000)))
     assert long == "🦊 졸린 여우: " + ui.plain("_" * 1000, module.QUOTE_LENGTH)
-    assert quote_of(types.SimpleNamespace(components=[])) == ""
+    assert quote_of(types.SimpleNamespace(webhook_id=None, components=[])) == ""
 
 
 async def test_old_cards_in_other_channels(env, store):
     anon, _, old = env
     for action in (anon.open_form, anon.open_reply):
-        with pytest.raises(ui.Refusal, match="<#5>"):
+        with pytest.raises(ui.Refusal, match="받지 않아요"):
             await action(AnonPress(old))
     with pytest.raises(ui.Refusal):
         await anon.submit(AnonPress(old), "글", "")
-    store.set_setting(CHANNEL_KEY, "404")
+    store.set_setting(CHANNELS_KEY, "{}")
     with pytest.raises(ui.Refusal, match="받지 않아요"):
         await anon.open_form(AnonPress(old))
 
@@ -162,11 +162,11 @@ def test_nicknames(env, store, monkeypatch):
     anon, _, _ = env
     now = [kst(2026, 12, 24, 0, 5)]
     monkeypatch.setattr(module.time, "time", lambda: now[0])
-    first = [anon.nickname(i) for i in range(200)]
+    first = [anon.nickname(i, 5) for i in range(200)]
     now[0] = kst(2026, 12, 24, 23, 59)
-    assert [anon.nickname(i) for i in range(200)] == first and len(set(first)) > 150
+    assert [anon.nickname(i, 5) for i in range(200)] == first and len(set(first)) > 150
     now[0] = kst(2026, 12, 25, 0, 1)
-    assert [anon.nickname(i) for i in range(200)] != first
+    assert [anon.nickname(i, 5) for i in range(200)] != first
     assert len(set(ADJECTIVES)) == len(ADJECTIVES) == len(ANIMALS) == 40
     assert len(Anon(types.SimpleNamespace(store=store))._key) == 0
 
@@ -175,8 +175,8 @@ async def test_key_is_dropped_after_midnight_without_a_new_post(env, monkeypatch
     anon, _, _ = env
     now = [kst(2026, 12, 24, 23, 59)]
     monkeypatch.setattr(module.time, "time", lambda: now[0])
-    anon.nickname(USER)
-    key = anon._key
+    anon.nickname(USER, 5)
+    key, anon.caught_up = anon._key, True
     await anon.tick(None)
     assert anon._key == key
     now[0] = kst(2026, 12, 25, 0, 1)
@@ -187,7 +187,7 @@ async def test_key_is_dropped_after_midnight_without_a_new_post(env, monkeypatch
 async def test_install(env, store):
     anon, _, other = env
     await anon.install(AnonPress(other), other)
-    assert store.get_setting(CHANNEL_KEY) == "6" and isinstance(other.sent[0], PanelCard)
+    assert anon.channels() == {5: None, 6: None} and isinstance(other.sent[0], PanelCard)
     other.permissions = discord.Permissions(view_channel=True)
     with pytest.raises(ui.Refusal):
         await anon.install(AnonPress(other), other)
@@ -212,3 +212,110 @@ async def test_cards_and_commands(env):
     for command in anon.commands():
         tree.add_command(command)
         assert command.to_dict(tree)
+
+
+# typed messages ---------------------------------------------------------
+
+
+class Hook:
+    token, user, name = "t", "me", "익명 이야기"
+
+    def __init__(self, channel):
+        self.channel, self.said, self.error = channel, [], None
+
+    async def send(self, content, *, username, avatar_url, allowed_mentions, files, wait):
+        if self.error:
+            raise self.error
+        assert wait and allowed_mentions.to_dict() == {"parse": []} and len(content) <= 2000
+        self.said.append((username, content, [f.filename for f in files]))
+
+
+class Typed:
+    """A typed message and the channel functions it needs."""
+
+    def __init__(self, channel, text, id=1000, user_id=USER, **kw):
+        self.channel, self.content, self.id = channel, text, id
+        self.author = types.SimpleNamespace(id=user_id, bot=False, notes=[])
+        self.author.send = self._note
+        self.webhook_id, self.type = None, discord.MessageType.default
+        self.created_at = discord.utils.utcnow()
+        self.attachments, self.stickers, self.message_snapshots, self.reference = [], [], [], None
+        self.__dict__.update(kw)
+
+    async def _note(self, text):
+        self.author.notes.append(text)
+
+
+@pytest.fixture
+def typed(env, monkeypatch):
+    anon, channel, _ = env
+    hook = Hook(channel)
+    channel.erased, channel.erase_error = [], None
+
+    async def webhooks():
+        return [hook]
+
+    async def delete_messages(messages, *, reason):
+        assert len(messages) >= 2  # a single deletion names the writer in the audit log
+        if channel.erase_error:
+            raise channel.erase_error
+        channel.erased.append(messages[0].id)
+
+    channel.webhooks, channel.delete_messages = webhooks, delete_messages
+    anon._save({5: 0.0, 6: None})
+    return anon, channel, hook
+
+
+async def test_typed_message_is_replaced(typed):
+    anon, channel, hook = typed
+    message = Typed(channel, "정모 후기예요 <@1> https://a.b/c_d")
+    await anon.on_message(message)
+    await anon.on_message(message)  # also found by the catch-up
+    ((name, text, files),) = hook.said
+    assert channel.erased == [1000] and text == message.content and not files
+    assert anon.nickname(USER, 5).endswith(name) and anon.nickname(USER, 6) != anon.nickname(USER, 5)
+
+
+async def test_only_members_in_converted_channels(typed):
+    anon, channel, hook = typed
+    other = types.SimpleNamespace(id=6)
+    await anon.on_message(Typed(other, "글"))
+    await anon.on_message(Typed(channel, "글", webhook_id=3))
+    await anon.on_message(Typed(channel, "글", type=discord.MessageType.pins_add))
+    anon._save({5: 9e12})
+    await anon.on_message(Typed(channel, "켜기 전에 쓴 글"))
+    assert not hook.said and not channel.erased
+
+
+async def test_nothing_is_posted_when_the_original_stays(typed):
+    anon, channel, hook = typed
+    channel.erase_error = http_error()
+    await anon.on_message(Typed(channel, "글"))
+    assert not hook.said
+
+
+async def test_text_comes_back_when_posting_fails(typed):
+    anon, channel, hook = typed
+    hook.error = http_error()
+    message = Typed(channel, "긴 후기")
+    await anon.on_message(message)
+    assert "긴 후기" in message.author.notes[0]
+
+
+async def test_photos_get_neutral_names_and_long_text_is_split(typed):
+    anon, channel, hook = typed
+
+    async def read():
+        return b"x"
+
+    photo = types.SimpleNamespace(filename="홍길동.JPG", read=read, is_spoiler=lambda: False)
+    await anon.on_message(Typed(channel, "가" * 2500, attachments=[photo]))
+    assert [(len(text), files) for _, text, files in hook.said] == [(2000, []), (500, ["file1.JPG"])]
+
+
+async def test_the_single_channel_of_before_is_taken_over(store):
+    store.set_setting("anon_channel_id", "7")
+    anon = Anon(types.SimpleNamespace(store=store, get_channel=None))
+    assert anon.channels() == {7: None}
+    anon.on_channel_delete(7)
+    assert Anon(types.SimpleNamespace(store=store, get_channel=None)).channels() == {}

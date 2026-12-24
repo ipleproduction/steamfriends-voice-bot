@@ -16,6 +16,7 @@ from discord import app_commands
 from . import ui
 from .activity import Activity
 from .anon import Anon
+from .fleeting import Fleeting
 from .announcer import ANNOUNCE_CHANNEL_KEY, Announcer, LookupUnavailable, PermanentSendError
 from .api import make_app
 from .callroom import CallRooms, MemberCount, RoomPanel, build_call_group
@@ -172,9 +173,11 @@ class VoiceBot(discord.Client):
         self.streaks = Activity(self)
         self.tts = TTS(self)
         self.anon = Anon(self)
+        self.fleeting = Fleeting(self)
         # Each of these has views(), commands() and tick(guild).
         self.features = (
-            self.party, self.teams, self.meetups, self.steam, self.streaks, self.tts, self.anon
+            self.party, self.teams, self.meetups, self.steam, self.streaks, self.tts, self.anon,
+            self.fleeting,
         )
         self._jobs: dict[str, asyncio.Task] = {}
         self._runner: web.AppRunner | None = None
@@ -423,6 +426,7 @@ class VoiceBot(discord.Client):
         self._gateway_up = False
         self.tracker.mark_disconnected()
         self.tts.on_disconnect()
+        self.anon.caught_up = False
 
     async def on_resumed(self) -> None:
         self._gateway_up = True
@@ -480,7 +484,14 @@ class VoiceBot(discord.Client):
     async def on_message(self, message: discord.Message) -> None:
         if self._ours(message.guild):
             self.tts.on_message(message)
-            await self.streaks.on_message(message)
+            if not self.unnamed(message.channel):
+                await self.streaks.on_message(message)
+            await asyncio.gather(self.anon.on_message(message), self.fleeting.on_message(message))
+
+    def unnamed(self, channel: Any) -> bool:
+        """Channels where nothing may record who wrote."""
+        ids = {channel.id, getattr(channel, "parent_id", None)}
+        return bool(ids & {*self.anon.channels(), self.fleeting.channel_id()})
 
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
         await self._forget_messages(payload.guild_id, payload.channel_id, [payload.message_id])
@@ -521,7 +532,7 @@ class VoiceBot(discord.Client):
             self.call_rooms.on_channel_delete(channel.id)
             self.member_count.on_channel_delete(channel.id)
             self.tickets.on_channel_delete(channel.id)
-            for feature in (self.meetups, self.steam, self.streaks):
+            for feature in (self.meetups, self.steam, self.streaks, self.anon):
                 feature.on_channel_delete(channel.id)
 
     async def on_guild_update(self, before: discord.Guild, after: discord.Guild) -> None:

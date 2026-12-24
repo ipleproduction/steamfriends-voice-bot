@@ -199,7 +199,7 @@ class Sink:
 def logger(store):
     sink = Sink()
     server_log = ServerLog(
-        NS(store=store, get_channel={9: sink}.get, tickets=NS(all=lambda: {5: {}}))
+        NS(store=store, get_channel={9: sink}.get, tickets=NS(all=lambda: {5: {}}), unnamed=lambda channel: channel.id == 77)
     )
     store.set_setting(LOG_CHANNEL_KEY, "9")
     return server_log, sink

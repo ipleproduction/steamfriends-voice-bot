@@ -155,7 +155,10 @@ class ServerLog:
             self.add(f"**통화 이동** {member.mention} · {left.name} → {entered.name}", GREY)
 
     def _private(self, message: discord.Message) -> bool:
-        """Inquiries stay between the member and the administrators."""
+        """Inquiries stay between the member and the administrators, and anonymous posts and
+        passing messages must not turn up here with a name."""
+        if self.bot.unnamed(message.channel):
+            return True
         tickets = self.bot.tickets.all()
         # A thread inside an inquiry has an id of its own.
         return message.channel.id in tickets or getattr(message.channel, "parent_id", None) in tickets
