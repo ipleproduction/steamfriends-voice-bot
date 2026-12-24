@@ -136,14 +136,16 @@ class Sink:
 @pytest.fixture
 def logger(store):
     sink = Sink()
-    server_log = ServerLog(NS(store=store, get_channel={9: sink}.get))
+    server_log = ServerLog(
+        NS(store=store, get_channel={9: sink}.get, tickets=NS(all=lambda: {5: {}}))
+    )
     store.set_setting(LOG_CHANNEL_KEY, "9")
     return server_log, sink
 
 
-def message(text, bot=False):
+def message(text, bot=False, channel_id=2):
     return NS(
-        author=NS(bot=bot, mention="<@1>"), channel=NS(mention="<#2>"), content=text,
+        author=NS(bot=bot, mention="<@1>"), channel=NS(mention="<#2>", id=channel_id), content=text,
         attachments=[], jump_url="https://x",
     )
 
@@ -169,6 +171,8 @@ async def test_messages(logger):
     server_log, sink = logger
     server_log.on_delete(message("지울 글"))
     server_log.on_delete(message("bot", bot=True))
+    server_log.on_delete(message("문의", channel_id=5))
+    server_log.on_edit(message("문의", channel_id=5), message("수정", channel_id=5))
     server_log.on_edit(message("가"), message("나"))
     server_log.on_edit(message("같음"), message("같음"))
     await server_log.flush()

@@ -23,6 +23,7 @@ from .serverlog import ServerLog, build_log_group
 from .service import StatsService
 from .stats import MonthStats, month_of, parse_month, previous_month
 from .store import Store
+from .tickets import ClosedTicketView, OpenTicketView, PanelView, Tickets, build_ticket_group
 from .tracker import Occupant, Tracker, desired_states
 from .verify import SiteClient, Verifier, VerifyView, build_verify_group
 
@@ -142,6 +143,7 @@ class VoiceBot(discord.Client):
         self.member_count = MemberCount(self)
         self.entrance = Entrance(self)
         self.server_log = ServerLog(self)
+        self.tickets = Tickets(self)
         self._log_task: asyncio.Task | None = None
         self._sweep_task: asyncio.Task | None = None
         self._runner: web.AppRunner | None = None
@@ -160,6 +162,9 @@ class VoiceBot(discord.Client):
             self.add_view(RoomPanel(self.call_rooms))
             self.tree.add_command(build_entrance_group(self.entrance), guild=guild)
             self.tree.add_command(build_log_group(self.server_log), guild=guild)
+            self.tree.add_command(build_ticket_group(self.tickets), guild=guild)
+            for view in (PanelView, OpenTicketView, ClosedTicketView):
+                self.add_view(view(self.tickets))
             if self.verifier is not None:
                 self.tree.add_command(build_verify_group(self.verifier), guild=guild)
                 self.add_view(VerifyView(self.verifier))
@@ -389,6 +394,7 @@ class VoiceBot(discord.Client):
             self.guest_rooms.on_channel_delete(channel.id)
             self.call_rooms.on_channel_delete(channel.id)
             self.member_count.on_channel_delete(channel.id)
+            self.tickets.on_channel_delete(channel.id)
 
     async def on_guild_update(self, before: discord.Guild, after: discord.Guild) -> None:
         if after.id == self.cfg.guild_id and before.afk_channel != after.afk_channel:

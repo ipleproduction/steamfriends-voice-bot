@@ -142,8 +142,12 @@ class ServerLog:
         else:
             self.add(f"**통화 이동** {member.mention} · {left.name} → {entered.name}", GREY)
 
+    def _private(self, message: discord.Message) -> bool:
+        """Inquiries stay between the member and the administrators."""
+        return message.channel.id in self.bot.tickets.all()
+
     def on_delete(self, message: discord.Message) -> None:
-        if message.author.bot:
+        if message.author.bot or self._private(message):
             return
         files = f"\n첨부 {len(message.attachments)}개" if message.attachments else ""
         self.add(
@@ -154,7 +158,7 @@ class ServerLog:
 
     def on_edit(self, before: discord.Message, after: discord.Message) -> None:
         # Discord also sends an edit when it adds a link preview.
-        if after.author.bot or before.content == after.content:
+        if after.author.bot or before.content == after.content or self._private(after):
             return
         self.add(
             f"**글 고침** {after.author.mention} · {after.jump_url}\n"
