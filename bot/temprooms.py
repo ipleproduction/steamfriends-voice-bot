@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any
 
 import discord
 
+from . import ui
+
 if TYPE_CHECKING:
     from .main import VoiceBot
 
@@ -68,9 +70,11 @@ class TempRooms:
         return {int(k): v for k, v in json.loads(raw).items()} if raw else {}
 
     def _remember(self, channel_id: int, owner_id: int) -> None:
-        self.store.set_setting(self.rooms_key, json.dumps({**self.rooms(), channel_id: owner_id}))
-        if not self.counted:
-            self.store.add_excluded_channel(channel_id, time.time())
+        # Together, or a crash in between would count the room's time in the statistics.
+        with self.store.transaction():
+            self.store.set_setting(self.rooms_key, json.dumps({**self.rooms(), channel_id: owner_id}))
+            if not self.counted:
+                self.store.add_excluded_channel(channel_id, time.time())
 
     def _forget(self, channel_id: int) -> None:
         rooms = self.rooms()
@@ -126,18 +130,22 @@ class TempRooms:
                 await self._move(member, existing)
                 return
         try:
-            async with asyncio.timeout(CREATE_TIMEOUT_SECONDS):
-                room = await member.guild.create_voice_channel(
+            room = await ui.within(
+                CREATE_TIMEOUT_SECONDS,
+                member.guild.create_voice_channel(
                     self.room_name(member.display_name),
                     category=lobby.category,
                     reason=self.reason,
                     **self.room_options(member.guild),
-                )
+                ),
+                late=lambda room: room.delete(reason=self.reason),
+            )
         except (discord.DiscordException, TimeoutError):
             log.exception("could not create a room (%s)", self.reason)
             return
         self._remember(room.id, member.id)
-        if not await self._move(member, room):
+        # They may have gone elsewhere while the room was being made.
+        if member.id not in lobby.voice_states or not await self._move(member, room):
             await self._delete_if_empty(room)
             return
         await self.welcome(member, room)
@@ -157,6 +165,9 @@ class TempRooms:
         return True
 
     async def _delete_if_empty(self, channel: discord.VoiceChannel) -> None:
+        # During an outage every room looks empty.
+        if channel.guild.unavailable:
+            return
         if channel.id in self.rooms() and not has_people(channel):
             await self._delete(channel)
 

@@ -23,7 +23,7 @@ from .serverlog import ServerLog, build_log_group
 from .service import StatsService
 from .stats import MonthStats, month_of, parse_month, previous_month
 from .store import Store
-from .tickets import ClosedTicketView, OpenTicketView, PanelView, Tickets, build_ticket_group
+from .tickets import ClosedTicket, OpenTicket, Panel, Tickets, build_ticket_group
 from .tracker import Occupant, Tracker, desired_states
 from .verify import SiteClient, Verifier, VerifyView, build_verify_group
 
@@ -163,7 +163,7 @@ class VoiceBot(discord.Client):
             self.tree.add_command(build_entrance_group(self.entrance), guild=guild)
             self.tree.add_command(build_log_group(self.server_log), guild=guild)
             self.tree.add_command(build_ticket_group(self.tickets), guild=guild)
-            for view in (PanelView, OpenTicketView, ClosedTicketView):
+            for view in (Panel, OpenTicket, ClosedTicket):
                 self.add_view(view(self.tickets))
             if self.verifier is not None:
                 self.tree.add_command(build_verify_group(self.verifier), guild=guild)
@@ -274,6 +274,9 @@ class VoiceBot(discord.Client):
             return
         await self._sync_commands()
         self._start_observing()
+        guild = self._guild()
+        if guild is not None:
+            await self.entrance.clear_left_members(guild)
 
     async def on_guild_available(self, guild: discord.Guild) -> None:
         if guild.id == self.cfg.guild_id:
@@ -383,6 +386,11 @@ class VoiceBot(discord.Client):
     async def on_message_delete(self, message: discord.Message) -> None:
         if self._ours(message.guild):
             self.server_log.on_delete(message)
+
+    async def on_bulk_message_delete(self, messages: list[discord.Message]) -> None:
+        for message in messages:
+            if self._ours(message.guild):
+                self.server_log.on_delete(message)
 
     async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
         if self._ours(after.guild):

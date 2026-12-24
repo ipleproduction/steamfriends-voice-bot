@@ -8,8 +8,9 @@ them must be registered with bot.add_view().
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from typing import Any
+from typing import Any, Awaitable, Callable, Coroutine
 
 import discord
 from discord import ui
@@ -126,8 +127,89 @@ async def report(interaction: discord.Interaction, error: Exception) -> None:
         log.warning("could not reply: %s", exc)
 
 
+async def post(
+    channel: discord.abc.Messageable,
+    view: discord.ui.LayoutView,
+    *,
+    allowed_mentions: discord.AllowedMentions = NO_MENTIONS,
+    **options: Any,
+) -> discord.Message:
+    """Send a card. discord.py keeps every sent view in memory for good; stopping it leaves
+    the presses to the copy registered with bot.add_view()."""
+    try:
+        return await channel.send(view=view, allowed_mentions=allowed_mentions, **options)
+    finally:
+        view.stop()
+
+
+async def redraw(message: discord.Message | discord.PartialMessage, view: discord.ui.LayoutView) -> bool:
+    """Replace a posted card without pinging anyone. False when the message is gone."""
+    try:
+        await message.edit(view=view, allowed_mentions=NO_MENTIONS)
+    except discord.NotFound:
+        return False
+    finally:
+        view.stop()
+    return True
+
+
+_late: set[asyncio.Task[Any]] = set()
+
+
+async def within[T](
+    seconds: float,
+    request: Coroutine[Any, Any, T],
+    late: Callable[[T], Awaitable[object]] | None = None,
+) -> T:
+    """Wait for a Discord request for a limited time without cancelling it.
+
+    Cancelling is not safe: the request may already have succeeded, and cancelling during
+    a global rate limit stalls every later request. On TimeoutError the request goes on by
+    itself and `late` gets its result."""
+    task = asyncio.ensure_future(request)
+    done, _ = await asyncio.wait({task}, timeout=seconds)
+    if done:
+        return task.result()
+
+    async def finish() -> None:
+        try:
+            result = await task
+            if late is not None:
+                await late(result)
+        except Exception:
+            log.warning("a slow request failed", exc_info=True)
+
+    follow_up = asyncio.create_task(finish())
+    _late.add(follow_up)
+    follow_up.add_done_callback(_late.discard)
+    raise TimeoutError
+
+
 class Form(ui.Modal):
     """A modal whose errors reach the member through report()."""
 
+    def __init__(self, *, title: str) -> None:
+        # Without a timeout, forms that are closed unsent stay in memory.
+        super().__init__(title=title, timeout=1800)
+
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         await report(interaction, error)
+
+
+class Press(ui.Button[Any]):
+    """A button that hands its interaction to a function."""
+
+    def __init__(
+        self,
+        label: str,
+        custom_id: str,
+        handler: Callable[[discord.Interaction], Awaitable[None]],
+        *,
+        emoji: str | None = None,
+        style: discord.ButtonStyle = discord.ButtonStyle.secondary,
+    ) -> None:
+        super().__init__(label=label, custom_id=custom_id, emoji=emoji, style=style)
+        self.handler = handler
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self.handler(interaction)

@@ -16,14 +16,18 @@ The lobby and the rooms are excluded from the voice statistics.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import discord
 from discord import app_commands
 
 from .temprooms import TempRooms
+
+if TYPE_CHECKING:
+    from .main import VoiceBot
 
 log = logging.getLogger("voicebot.guestroom")
 
@@ -72,6 +76,11 @@ class GuestRooms(TempRooms):
     needed_permissions = NEEDED_PERMISSIONS
     counted = False
 
+    def __init__(self, bot: VoiceBot) -> None:
+        super().__init__(bot)
+        self._uses_lock = asyncio.Lock()
+        self._unclaimed = 0  # link uses whose member has not been handled yet
+
     def room_name(self, display_name: str) -> str:
         return room_name(display_name)
 
@@ -80,7 +89,16 @@ class GuestRooms(TempRooms):
 
     async def came_by_link(self, guild: discord.Guild) -> bool:
         """Whether a guest room link was used since the last call: the member who just
-        joined is a visitor. Discord does not say which invite a member used."""
+        joined is a visitor. Discord does not say which invite a member used, so when a
+        member and a visitor join in the same second the two may be mixed up."""
+        async with self._uses_lock:
+            await self._count_uses(guild)
+            if self._unclaimed == 0:
+                return False
+            self._unclaimed -= 1
+            return True
+
+    async def _count_uses(self, guild: discord.Guild) -> None:
         seen = json.loads(self.store.get_setting(USES_KEY) or "{}")
         uses = {}
         for channel_id in self.rooms():
@@ -93,7 +111,7 @@ class GuestRooms(TempRooms):
                 log.exception("could not read the invites of room %s", channel_id)
                 uses[key] = seen.get(key, 0)
         self.store.set_setting(USES_KEY, json.dumps(uses))
-        return any(count > seen.get(key, 0) for key, count in uses.items())
+        self._unclaimed += sum(max(0, count - seen.get(key, 0)) for key, count in uses.items())
 
     async def welcome(self, member: discord.Member, room: discord.VoiceChannel) -> None:
         try:

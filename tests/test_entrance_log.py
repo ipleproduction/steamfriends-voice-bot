@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import types
 
 import discord
@@ -44,7 +45,7 @@ def env(store):
 
 
 def react(user_id, message_id=77, emoji="👌"):
-    return NS(user_id=user_id, message_id=message_id, emoji=emoji)
+    return NS(user_id=user_id, message_id=message_id, emoji=discord.PartialEmoji.from_str(emoji))
 
 
 async def test_newcomer_gets_the_join_role_but_bots_do_not(env):
@@ -89,13 +90,47 @@ async def test_unreadable_invites_still_give_the_role(env):
 async def test_rules_reaction_adds_and_removes_the_role(env):
     entrance, guild = env
     member = Person(guild, 1)
+    member.roles = ["everyone", "other"]
     await entrance.on_reaction(guild, react(1, message_id=78), add=True)
     await entrance.on_reaction(guild, react(1, emoji="👍"), add=True)
-    assert member.roles == []
+    assert member.roles == ["everyone", "other"]
     await entrance.on_reaction(guild, react(1), add=True)
-    assert member.roles == [USER]
+    assert member.roles == ["everyone", "other", USER]
     await entrance.on_reaction(guild, react(1), add=False)
-    assert member.roles == []
+    assert member.roles == ["everyone", "other"]
+
+
+async def test_visitor_who_accepts_the_rules_becomes_a_newcomer(env):
+    entrance, guild = env
+    visitor = Person(guild, 1)
+    visitor.roles = ["everyone"]
+    await entrance.on_reaction(guild, react(1), add=True)
+    assert visitor.roles == ["everyone", UNVERIFIED, USER]
+
+
+async def test_custom_emoji_matches_by_id(env, store):
+    entrance, guild = env
+    store.set_setting(e.RULES_EMOJI_KEY, "rules:123456789012345678")
+    member = Person(guild, 1)
+    await entrance.on_reaction(guild, react(1, emoji="<:renamed:123456789012345678>"), add=True)
+    assert USER in member.roles
+
+
+async def test_quick_undo_wins_over_a_slow_grant(env):
+    entrance, guild = env
+    member = Person(guild, 1)
+    member.roles = ["everyone", "other"]
+    grant = member.add_roles
+
+    async def slow(role, reason):
+        await asyncio.sleep(0.02)
+        await grant(role, reason)
+
+    member.add_roles = slow
+    await asyncio.gather(
+        entrance.on_reaction(guild, react(1), add=True), entrance.on_reaction(guild, react(1), add=False)
+    )
+    assert USER not in member.roles
 
 
 async def test_leaving_takes_back_the_rules_reaction(env, store):
@@ -134,10 +169,16 @@ def test_roles_the_bot_cannot_give():
         def __ge__(self, other):
             return self.position >= other.position
 
-    guild = NS(me=NS(guild_permissions=discord.Permissions(manage_roles=True), top_role=Role(5)))
-    assert role_problem(guild, Role(4)) is None
-    assert "위로" in role_problem(guild, Role(5))
-    assert role_problem(guild, Role(1, managed=True))
+    guild = NS(owner_id=1, me=NS(guild_permissions=discord.Permissions(manage_roles=True), top_role=Role(5)))
+    owner = NS(id=1)
+    assert role_problem(guild, Role(4), owner) is None
+    assert "위로" in role_problem(guild, Role(5), owner)
+    assert role_problem(guild, Role(1, managed=True), owner)
+    helper = NS(id=2, guild_permissions=discord.Permissions(manage_roles=True), top_role=Role(3))
+    assert role_problem(guild, Role(2), helper) is None
+    assert "본인이" in role_problem(guild, Role(3), helper)
+    helper.guild_permissions = discord.Permissions(manage_guild=True)
+    assert "본인이" in role_problem(guild, Role(2), helper)
 
 
 # server log -----------------------------------------------------------------
@@ -145,9 +186,12 @@ def test_roles_the_bot_cannot_give():
 
 class Sink:
     def __init__(self):
-        self.batches = []
+        self.batches, self.error = [], None
 
     async def send(self, embeds, silent):
+        if self.error:
+            raise self.error
+        assert sum(map(len, embeds)) <= 6000 and len(embeds) <= 10
         self.batches.append([x.description for x in embeds])
 
 
@@ -201,9 +245,33 @@ async def test_messages(logger):
 async def test_ten_longest_entries_fit_one_discord_message(logger):
     server_log, sink = logger
     for _ in range(10):
-        server_log.on_edit(message("가" * 4000), message("나" * 4000))
+        server_log.on_edit(message("가\n" * 2000), message("나\n" * 2000))
+    while server_log._queue:
+        await server_log.flush()
+    assert sum(map(len, sink.batches)) == 10
+
+
+async def test_lines_wait_out_an_outage_but_not_a_refusal(logger):
+    server_log, sink = logger
+    server_log.add("x", 0)
+    sink.error = discord.HTTPException(NS(status=503, reason="x"), "x")
     await server_log.flush()
-    assert sum(map(len, sink.batches[0])) <= 6000
+    assert len(server_log._queue) == 1
+    sink.error = None
+    await server_log.flush()
+    assert sink.batches == [["x"]] and not server_log._queue
+    server_log.add("y", 0)
+    sink.error = discord.Forbidden(NS(status=403, reason="x"), "x")
+    await server_log.flush()
+    assert not server_log._queue
+
+
+async def test_threads_in_an_inquiry_stay_private(logger):
+    server_log, _ = logger
+    note = message("신분증", channel_id=77)
+    note.channel.parent_id = 5
+    server_log.on_delete(note)
+    assert not server_log._queue
 
 
 async def test_voice_moves(logger):
@@ -228,7 +296,7 @@ def test_audit_lines():
     A = discord.AuditLogAction
     kick = audit_text(entry(A.kick, reason="광고"))
     assert "추방" in kick and "<@9>" in kick and "광고" in kick
-    roles = audit_text(entry(A.member_role_update, after={"roles": [NS(mention="<@&5>")]}, before={"roles": []}))
+    roles = audit_text(entry(A.member_role_update, after={"roles": [discord.Object(5)]}, before={"roles": []}))
     assert "+ <@&5>" in roles
     assert "가 → 나" in audit_text(entry(A.channel_update, before={"name": "가"}, after={"name": "나"}))
     assert audit_text(entry(A.channel_create, bot=True)) is None

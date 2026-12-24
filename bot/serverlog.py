@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING
 import discord
 from discord import app_commands
 
+from .ui import clip
+
 if TYPE_CHECKING:
     from .main import VoiceBot
 
@@ -23,7 +25,8 @@ LOG_CHANNEL_KEY = "log_channel_id"
 FLUSH_SECONDS = 2
 EMBEDS_PER_MESSAGE = 10
 QUEUE_LIMIT = 500
-TEXT_LIMIT = 500  # ten embeds must stay under Discord's 6000 characters per message
+TEXT_LIMIT = 500
+MESSAGE_LIMIT = 6000  # Discord counts the text of all embeds in a message together
 
 GREEN, RED, YELLOW, GREY = 0x57F287, 0xED4245, 0xFEE75C, 0x99AAB5
 
@@ -49,12 +52,8 @@ ACTIONS = {
 }
 
 
-def clip(text: str, limit: int = TEXT_LIMIT) -> str:
-    return text if len(text) <= limit else text[: limit - 1] + "…"
-
-
-def quote(text: str) -> str:
-    return clip(text.replace("\n", "\n> ")) if text else "(글 없음)"
+def quote(text: str, limit: int = TEXT_LIMIT) -> str:
+    return clip("> " + text.replace("\n", "\n> "), limit) if text else "> (글 없음)"
 
 
 def audit_text(entry: discord.AuditLogEntry) -> str | None:
@@ -72,8 +71,8 @@ def audit_text(entry: discord.AuditLogEntry) -> str | None:
     actor = entry.user.mention if entry.user else "알 수 없음"
     details = []
     if entry.action is Action.member_role_update:
-        details += [f"+ {r.mention}" for r in getattr(after, "roles", None) or []]
-        details += [f"- {r.mention}" for r in getattr(before, "roles", None) or []]
+        details += [f"+ <@&{r.id}>" for r in getattr(after, "roles", None) or []]
+        details += [f"- <@&{r.id}>" for r in getattr(before, "roles", None) or []]
     else:
         for key, title in (("name", "이름"), ("nick", "별명")):
             old, new = getattr(before, key, None), getattr(after, key, None)
@@ -81,7 +80,7 @@ def audit_text(entry: discord.AuditLogEntry) -> str | None:
                 details.append(f"{title}: {old or '없음'} → {new or '없음'}")
     if entry.reason:
         details.append(f"사유: {entry.reason}")
-    return clip("\n".join([f"**{label}** {target} (한 사람: {actor})", *details]))
+    return clip("\n".join([f"**{label}** {target} (한 사람: {actor})", *details]), TEXT_LIMIT)
 
 
 class ServerLog:
@@ -93,6 +92,10 @@ class ServerLog:
     def channel_id(self) -> int | None:
         raw = self.store.get_setting(LOG_CHANNEL_KEY)
         return int(raw) if raw else None
+
+    def set_channel(self, channel_id: int | None) -> None:
+        self.store.set_setting(LOG_CHANNEL_KEY, str(channel_id or ""))
+        self._queue.clear()
 
     def add(self, text: str, color: int) -> None:
         if self.channel_id() is not None:
@@ -112,13 +115,22 @@ class ServerLog:
         if not self._queue:
             return
         channel = self.bot.get_channel(self.channel_id() or 0)
-        batch = [self._queue.popleft() for _ in range(min(len(self._queue), EMBEDS_PER_MESSAGE))]
-        if channel is None:
+        if channel is None:  # reconnecting; the queue is bounded
             return
+        batch: list[discord.Embed] = []
+        for embed in self._queue:
+            if len(batch) == EMBEDS_PER_MESSAGE or sum(map(len, batch)) + len(embed) > MESSAGE_LIMIT:
+                break
+            batch.append(embed)
         try:
             await channel.send(embeds=batch, silent=True)
-        except discord.DiscordException:
+        except discord.HTTPException as exc:
             log.warning("could not write %d server log entries", len(batch), exc_info=True)
+            if exc.status >= 500:
+                return  # Discord's trouble: try the same lines again
+        for embed in batch:
+            if self._queue and self._queue[0] is embed:
+                self._queue.popleft()
 
     # events -------------------------------------------------------------
 
@@ -144,7 +156,9 @@ class ServerLog:
 
     def _private(self, message: discord.Message) -> bool:
         """Inquiries stay between the member and the administrators."""
-        return message.channel.id in self.bot.tickets.all()
+        tickets = self.bot.tickets.all()
+        # A thread inside an inquiry has an id of its own.
+        return message.channel.id in tickets or getattr(message.channel, "parent_id", None) in tickets
 
     def on_delete(self, message: discord.Message) -> None:
         if message.author.bot or self._private(message):
@@ -152,7 +166,7 @@ class ServerLog:
         files = f"\n첨부 {len(message.attachments)}개" if message.attachments else ""
         self.add(
             f"**글 지워짐** {message.author.mention} · {message.channel.mention}\n"
-            f"> {quote(message.content)}{files}",
+            f"{quote(message.content)}{files}",
             RED,
         )
 
@@ -162,7 +176,7 @@ class ServerLog:
             return
         self.add(
             f"**글 고침** {after.author.mention} · {after.jump_url}\n"
-            f"> {quote(clip(before.content, 230))}\n→\n> {quote(clip(after.content, 230))}",
+            f"{quote(before.content, 230)}\n→\n{quote(after.content, 230)}",
             YELLOW,
         )
 
@@ -191,13 +205,19 @@ def build_log_group(server_log: ServerLog) -> app_commands.Group:
         elif not (perms.view_channel and perms.send_messages and perms.embed_links):
             text = f"{channel.mention}에서 봇에게 메시지 보내기, 링크 첨부 권한을 주세요."
         else:
-            server_log.store.set_setting(LOG_CHANNEL_KEY, str(channel.id))
-            text = f"서버 로그를 {channel.mention}에 올려요."
+            server_log.set_channel(channel.id)
+            readers = sum(
+                1 for m in interaction.guild.members if not m.bot and channel.permissions_for(m).view_channel
+            )
+            text = (
+                f"서버 로그를 {channel.mention}에 올려요. 지운 글까지 보이는데, "
+                f"지금 이 채널을 볼 수 있는 사람은 {readers}명이에요."
+            )
         await interaction.response.send_message(text, ephemeral=True)
 
     @group.command(name="끄기", description="서버 로그 그만 올리기")
     async def off_command(interaction: discord.Interaction) -> None:
-        server_log.store.set_setting(LOG_CHANNEL_KEY, "")
+        server_log.set_channel(None)
         await interaction.response.send_message("서버 로그를 껐어요.", ephemeral=True)
 
     return group
