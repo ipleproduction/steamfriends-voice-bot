@@ -1,0 +1,31 @@
+name: steamfriends-voice
+
+services:
+  bot:
+    build: .
+    image: steamfriends-voice-bot:local
+    restart: unless-stopped
+    env_file: bot.env
+    environment:
+      DB_PATH: /data/voice.db
+    volumes:
+      - ./data:/data
+    stop_grace_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "3"
+
+  tunnel:
+    image: cloudflare/cloudflared:2026.11.1
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    env_file: tunnel.env
+    depends_on:
+      - bot
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "3"
