@@ -148,7 +148,7 @@ class Interaction:
 
         async def send(content=None, **kw):
             assert self.response.done and kw["ephemeral"]
-            self.said.append(content)
+            self.said.append(content or kw["view"])
 
         self.followup = types.SimpleNamespace(send=send)
 
@@ -473,7 +473,7 @@ async def test_card_closes_itself_and_old_buttons_are_refused(env):
     env.world.edit_error = error(discord.DiscordServerError, 503)
     await env.tick(START + 3 * HOUR)
     env.world.edit_error = None
-    env.restart()  # the failed edit is forgotten; the next press repairs the card
+    env.restart()
     assert "끝난" in (await env.press(2, event.id, "meetup:yes")).said[0]
     assert buttons(env.world.messages[event.id].view) == []
     await env.tick(START + 31 * DAY)
@@ -592,6 +592,145 @@ async def test_poll_ends_when_every_date_has_passed(env):
     await env.tick(START + DAY)
     assert env.meetups.poll(poll_id).state == "expired"
     assert buttons(env.world.messages[poll_id].view) == []
+
+
+# found in review -------------------------------------------------------------
+
+
+async def test_private_thread_is_listed_for_its_members_only(env):
+    base = discord.Permissions(view_channel=True)
+    parent = types.SimpleNamespace(permissions_for=lambda _: base)
+    thread = discord.Thread.__new__(discord.Thread)
+    thread._type, thread.id, thread.parent_id = discord.ChannelType.private_thread, 70, 50
+    invited = {2}
+
+    async def get_thread_member(thread_id, user_id):
+        if user_id not in invited:
+            raise error(discord.NotFound, 404)
+        return {"id": thread_id, "user_id": user_id, "join_timestamp": "2026-12-24T00:00:00+00:00", "flags": 0}
+
+    thread._state = types.SimpleNamespace(http=types.SimpleNamespace(get_thread_member=get_thread_member))
+    thread.guild = types.SimpleNamespace(get_channel=lambda _: parent)
+    # GuildChannel.permissions_for needs a full guild; only its result matters here.
+    original = discord.abc.GuildChannel.permissions_for
+    discord.abc.GuildChannel.permissions_for = lambda channel, member: discord.Permissions(base.value)
+    try:
+        assert await meetup._may_see(thread, types.SimpleNamespace(id=2))
+        assert not await meetup._may_see(thread, types.SimpleNamespace(id=3))
+        base.manage_threads = True
+        assert await meetup._may_see(thread, types.SimpleNamespace(id=3))
+        thread.guild = types.SimpleNamespace(get_channel=lambda _: None)
+        assert not await meetup._may_see(thread, types.SimpleNamespace(id=2))
+    finally:
+        discord.abc.GuildChannel.permissions_for = original
+
+
+async def test_restart_while_the_thread_is_made_leaves_one_event(env):
+    poll_id = await env.poll()
+    slot = env.meetups.poll(poll_id).slots[0]
+    await env.press(2, poll_id, "meetup:vote", [slot])
+    env.world.thread_error = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await env.meetups.confirm(Interaction(1, env.channel), poll_id, slot, "지산")
+    env.world.thread_error = None
+    env.restart()
+    with pytest.raises(ui.Refusal, match="끝난 투표"):
+        await env.meetups.confirm(Interaction(1, env.channel), poll_id, slot, "지산")
+    assert len(env.meetups.upcoming()) == 1
+    await env.tick()
+    assert buttons(env.world.messages[poll_id].view) == []
+
+
+async def test_unshown_changes_survive_a_restart(env):
+    event = await env.event()
+    env.world.edit_error = error(discord.DiscordServerError, 503)
+    await env.press(2, event.id, "meetup:yes")
+    env.restart()
+    env.world.edit_error = None
+    await env.tick()
+    assert "참석 2" in text(env.world.messages[event.id].view)
+
+
+async def test_refused_edit_of_a_cancelled_card_is_repeated(env):
+    event = await env.event()
+    env.world.edit_error = error(discord.Forbidden, 403)
+    await env.meetups.cancel(Interaction(1, env.channel), event.id)
+    env.world.edit_error = None
+    await env.tick()
+    assert buttons(env.world.messages[event.id].view)  # not every minute
+    await env.tick(NOW + meetup.REDRAW_RETRY_SECONDS)
+    assert buttons(env.world.messages[event.id].view) == []
+
+
+async def test_change_during_an_edit_is_drawn_too(env):
+    event = await env.event()
+    drawing = asyncio.create_task(env.meetups._draw(event.id))
+    await asyncio.sleep(0)
+    with env.store.transaction():
+        env.store.conn.execute("UPDATE meetup_events SET title = '새 제목' WHERE id = ?", (event.id,))
+        env.meetups._touch(event.id)
+    await drawing
+    await env.tick()
+    assert "새 제목" in text(env.world.messages[event.id].view)
+
+
+async def test_nobody_is_told_of_a_seat_they_gave_up(env, monkeypatch):
+    event = await env.event(capacity=1)
+    await env.press(2, event.id, "meetup:yes")
+    show, withdrawn = env.meetups._show, []
+
+    async def slow_show(record_id):
+        if not withdrawn:
+            withdrawn.append(True)
+            await env.press(2, event.id, "meetup:no")
+        await show(record_id)
+
+    monkeypatch.setattr(env.meetups, "_show", slow_show)
+    await env.press(1, event.id, "meetup:no")
+    assert env.meetups.event(event.id).who("yes") == [] and env.world.pings() == []
+
+
+async def test_no_news_about_an_event_cancelled_meanwhile(env):
+    event = await env.event()
+    await env.meetups.cancel(Interaction(1, env.channel), event.id)
+    assert await env.meetups._ping(event.id, "시간이 바뀌었어요", [1])
+    assert env.world.pings() == []
+
+
+async def test_passed_candidate_leaves_the_menu_and_costs_no_votes(env):
+    poll_id = await env.poll()
+    first, second = env.meetups.poll(poll_id).slots
+    await env.press(2, poll_id, "meetup:vote", [second])
+    env.clock.set(START + 1)
+    assert "지난 날짜" in (await env.press(2, poll_id, "meetup:vote", [first])).said[0]
+    assert env.meetups.poll(poll_id).voters(second) == [2]
+    other = await env.poll((START + 2, START + DAY))
+    await env.tick(START + 3)
+    menu = buttons(env.world.messages[other].view)[0]
+    assert [o.value for o in menu.options] == [str(int(START + DAY))]
+    edits = env.world.edits
+    await env.tick(START + 60)
+    assert env.world.edits == edits
+
+
+async def test_refused_reminder_is_sent_once_permitted(env):
+    event = await env.event()
+    refused = error(discord.Forbidden, 403)
+    env.world.send_error = {event.thread_id: refused, 50: refused}
+    await env.tick(START - HOUR)
+    env.world.send_error = {}
+    await env.tick(START - HOUR + 60)
+    await env.tick(START - HOUR + 120)
+    assert len(env.world.pings()) == 1
+
+
+async def test_reminder_that_may_have_been_posted_is_not_repeated(env):
+    event = await env.event()
+    env.world.send_error = {event.thread_id: error(discord.DiscordServerError, 503)}
+    await env.tick(START - HOUR)
+    env.world.send_error = {}
+    await env.tick(START - HOUR + 60)
+    assert env.world.pings() == []
 
 
 # commands and looks ---------------------------------------------------------

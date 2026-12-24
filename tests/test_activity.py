@@ -58,6 +58,7 @@ class Member:
         self.joined_at = datetime.fromtimestamp(joined, timezone.utc)
         self.display_avatar = types.SimpleNamespace(url="https://cdn.discordapp.com/a.png")
         self.calls, self.error, self.hold = [], None, None
+        self.on_discord = set()  # role ids; self.roles is the cache, updated by gateway events
         guild.people[id] = self
 
     async def add_roles(self, *roles, reason=None, atomic=True):
@@ -66,12 +67,15 @@ class Member:
             await self.hold.wait()
         if self.error:
             raise self.error
-        self.roles += roles
+        self.on_discord |= {r.id for r in roles}
+        if not self.guild.slow_gateway:
+            self.roles += roles
 
     async def remove_roles(self, *roles, reason=None, atomic=True):
         self.calls.append("remove")
         if self.error:
             raise self.error
+        self.on_discord -= {r.id for r in roles}
         self.roles = [r for r in self.roles if r not in roles]
 
 
@@ -79,6 +83,7 @@ class Guild:
     def __init__(self):
         self.people, self.channels, self.roles = {}, {NEWS: Channel(NEWS), STAFF: Channel(STAFF)}, {7: Role(7)}
         self.unavailable, self.chunked, self.owner_id = False, True, 1
+        self.slow_gateway = False
         self.me = types.SimpleNamespace(guild_permissions=discord.Permissions.all(), top_role=Role(1, 10))
 
     @property
@@ -108,12 +113,15 @@ class Env:
         self.store, self.clock = store, Clock(START)
         self.tracker = Tracker(store, self.clock, monotonic=self.clock, max_silence_seconds=10 * DAY)
         self.tracker.begin_observation()
-        self.guild = Guild()
+        self.guild, self.tickets = Guild(), {}
         self.a = self.restart()
 
     def restart(self):
         service = StatsService(self.store, self.tracker, 3600, self.clock)
-        self.a = Activity(types.SimpleNamespace(store=self.store, service=service, tracker=self.tracker))
+        tickets = types.SimpleNamespace(all=lambda: self.tickets)
+        self.a = Activity(
+            types.SimpleNamespace(store=self.store, service=service, tracker=self.tracker, tickets=tickets)
+        )
         return self.a
 
     def member(self, id, **kw):
@@ -124,7 +132,7 @@ class Env:
 
     async def say(self, id, *when, author=None, **kw):
         at = kst(2026, 12, *when) if when else self.clock()
-        fields = {"webhook_id": None, "type": discord.MessageType.default, "is_system": lambda: False} | kw
+        fields = {"channel": types.SimpleNamespace(id=10), "webhook_id": None, "type": discord.MessageType.default, "is_system": lambda: False} | kw
         await self.a.on_message(
             types.SimpleNamespace(
                 guild=self.guild,
@@ -181,6 +189,31 @@ async def test_bots_webhooks_and_system_messages_do_not_count(env):
     await env.say(1, is_system=lambda: True)
     await env.say(1, type=discord.MessageType.poll_result)
     assert env.a.streaks() == {} and member
+
+
+async def test_private_inquiries_leave_no_trace(env, store):
+    member = env.member(1)
+    env.tickets = {70: {"owner": 1, "open": True}}
+    await env.say(1, channel=types.SimpleNamespace(id=70))
+    await env.say(1, channel=types.SimpleNamespace(id=71, parent_id=70))
+    profile = env.a.profile(member)
+    assert (profile.streak, profile.messages, profile.last_seen) == (0, 0, None)
+    await env.say(1, channel=types.SimpleNamespace(id=72, parent_id=10))
+    assert env.a.profile(member).messages == 1
+
+
+async def test_finished_days_are_read_from_segments_only_once(env, store):
+    env.voice(1, kst(2026, 11, 20, 12), 600)  # before counting began: last seen, no streak
+    env.voice(1, kst(2026, 12, 2, 12), 600)
+    env.voice(2, kst(2026, 12, 3, 23, 50), None)
+    env.member(1), env.member(2)
+    env.at(4, 0, 10)
+    before = env.a.active_days()
+    store.conn.execute("DELETE FROM segments WHERE ended_at IS NOT NULL")
+    assert env.restart().active_days() == before
+    assert before == {1: {day_of(kst(2026, 12, 2))}, 2: {day_of(kst(2026, 12, 3)), day_of(env.clock())}}
+    assert env.a.profile(env.guild.people[1]).last_seen == kst(2026, 12, 2, 12, 10)
+    assert env.a.profile(env.guild.people[2]).voice_seconds == 1200
 
 
 async def test_replayed_message_counts_for_the_day_it_was_written(env):
@@ -482,6 +515,45 @@ async def test_message_while_the_role_is_being_given(env):
     assert member.calls == ["add", "remove"] and member.roles == []
 
 
+async def test_role_is_taken_back_before_the_gateway_reports_it(env):
+    member = env.member(1)
+    env.quiet(1, 1)
+    env.guild.slow_gateway = True
+    env.at(3, 13)
+    await env.a.tick(env.guild)
+    assert member.on_discord == {7} and member.roles == []
+    await env.say(1)
+    assert member.on_discord == set() and env.a._quiet_rows() == []
+
+
+async def test_failed_removal_is_retried_after_the_rule_was_switched_off(env, store):
+    member = env.member(1)
+    env.quiet(1, 1)
+    env.at(3, 13)
+    await env.a.tick(env.guild)
+    member.error = forbidden()
+    await env.say(1)
+    store.set_setting(mod.QUIET_KEY, "")
+    member.error = None
+    env.at(4, 11)
+    await env.a.tick(env.guild)
+    assert member.on_discord == {7}
+    env.at(4, 12)
+    await env.a.tick(env.guild)
+    assert member.on_discord == set() and env.a._quiet_rows() == []
+
+
+async def test_reported_members_cost_nothing_until_there_is_news(env, monkeypatch):
+    env.member(1)
+    env.quiet(1, 9)
+    env.at(3, 13)
+    await env.a.tick(env.guild)
+    env.at(4, 13)
+    monkeypatch.setattr(env.a, "last_seen", lambda *args: pytest.fail("looked up again"))
+    await env.a.tick(env.guild)
+    assert len(env.staff) == 1
+
+
 async def test_failed_staff_card_is_sent_again_with_everything(env):
     env.member(1)
     env.quiet(1, 1)
@@ -518,21 +590,31 @@ class Interaction:
 
     def __init__(self, guild, user):
         self.guild, self.user, self.sent, self.edits, self.private = guild, user, [], [], []
-        self.done = False
+        self.done = self.hidden = False
         self.response = types.SimpleNamespace(
-            send_message=self._send, edit_message=self._edit, is_done=lambda: self.done
+            send_message=self._answer, defer=self._defer, is_done=lambda: self.done
         )
         self.followup = types.SimpleNamespace(send=self._send)
 
-    async def _send(self, content=None, *, view=None, ephemeral=False, allowed_mentions=None):
-        assert not self.done and allowed_mentions is ui.NO_MENTIONS
-        assert not (content and view)
-        self.done = True
-        (self.private if ephemeral else self.sent).append(content or view)
+    async def _defer(self, *, ephemeral=False, thinking=False):
+        assert not self.done
+        self.done, self.hidden = True, ephemeral
 
-    async def _edit(self, *, view, allowed_mentions):
+    async def _answer(self, content=None, **options):
         assert not self.done
         self.done = True
+        self._keep(content, **options)
+
+    async def _send(self, content=None, **options):
+        assert self.done and options.get("ephemeral", False) == self.hidden
+        self._keep(content, **options)
+
+    def _keep(self, content, *, view=None, ephemeral=False, allowed_mentions=None):
+        assert allowed_mentions is ui.NO_MENTIONS and not (content and view)
+        (self.private if ephemeral else self.sent).append(content or view)
+
+    async def edit_original_response(self, *, view, allowed_mentions):
+        assert self.done
         self.edits.append(view)
 
 

@@ -49,24 +49,23 @@ class Interaction:
         self.message = Message(channel, message_id)
         self.said, self.done = [], False
         self.response = types.SimpleNamespace(
-            is_done=lambda: self.done, defer=self._defer, send_message=self._first
+            is_done=lambda: self.done, defer=self._defer
         )
         self.followup = types.SimpleNamespace(send=self._say)
 
     async def _defer(self, **kw):
+        check(discord.InteractionResponse.defer, **kw)
         assert not self.done
         self.done = True
 
-    async def _first(self, content=None, **kw):
-        check(discord.InteractionResponse.send_message, content, **kw)
-        assert not self.done
-        self.done = True
-        message = await self.channel.send(content, view=kw["view"], allowed_mentions=kw["allowed_mentions"])
-        return types.SimpleNamespace(message_id=message.id)
-
-    async def _say(self, content, **kw):
-        assert self.done and kw["ephemeral"]
-        self.said.append(content)
+    async def _say(self, content=None, **kw):
+        check(discord.Webhook.send, content, **kw)
+        assert self.done
+        if kw.get("ephemeral"):
+            self.said.append(content)
+            return None
+        message = await self.channel.send(view=kw["view"], allowed_mentions=kw["allowed_mentions"])
+        return message if kw["wait"] else None  # without wait there is no message to remember
 
 
 @pytest.fixture
@@ -152,6 +151,63 @@ async def test_two_presses_at_once_leave_card_and_record_equal(env, store):
     await asyncio.gather(again(env, message_id, 1), again(env, message_id, 2))
     shown = text_of(env[1].cards[message_id])
     assert all(" · ".join(f"**회원{i}**" for i in team) in shown for team in stored(store)[0])
+
+
+def hold_first_redraw(monkeypatch):
+    """The first edit waits for the returned event; later ones go straight through."""
+    release, redraw, held = asyncio.Event(), ui.redraw, []
+
+    async def slow(message, card):
+        if not held:
+            held.append(card)
+            await release.wait()
+        return await redraw(message, card)
+
+    monkeypatch.setattr(module.ui, "redraw", slow)
+    return release
+
+
+async def test_command_is_acknowledged_while_a_redraw_is_slow(env, store, monkeypatch):
+    teams, channel, guild, room, _ = env
+    message_id = await start(env)
+    release = hold_first_redraw(monkeypatch)
+    slow = asyncio.create_task(again(env, message_id))
+    await asyncio.sleep(0.01)
+    interaction = Interaction(2, guild, channel, room)
+    command = asyncio.create_task(teams.start(interaction, 2))
+    await asyncio.sleep(0.01)
+    assert interaction.done and not command.done()
+    release.set()
+    await asyncio.gather(slow, command)
+    assert len(stored(store)) == 2
+
+
+async def test_late_redraw_does_not_hide_a_newer_shuffle(env, store, monkeypatch):
+    teams, channel, _, room, _ = env
+    message_id = await start(env)
+    release = hold_first_redraw(monkeypatch)
+    monkeypatch.setattr(module, "NETWORK_TIMEOUT_SECONDS", 0.05)
+    assert "느려요" in (await again(env, message_id))[0]
+    room.set((1, 6, 7))
+    assert await again(env, message_id) == []
+    release.set()
+    await asyncio.sleep(0.02)
+    shown = text_of(channel.cards[message_id])
+    assert "회원6" in shown and "회원5" not in shown
+    assert channel.edits == 3  # and no endless redrawing
+
+
+async def test_late_redraw_does_not_revive_a_retired_card(env, monkeypatch):
+    teams, channel, guild, *_ = env
+    message_id = await start(env)
+    release = hold_first_redraw(monkeypatch)
+    monkeypatch.setattr(module, "NETWORK_TIMEOUT_SECONDS", 0.05)
+    await again(env, message_id)
+    guild.channels.clear()
+    await teams.tick(guild)
+    release.set()
+    await asyncio.sleep(0.02)
+    assert buttons(channel.cards[message_id]) == []
 
 
 async def test_failed_redraw_keeps_the_shown_teams(env, store):

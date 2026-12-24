@@ -125,16 +125,18 @@ class Teams:
         room = voice.channel
         teams = split(people_in(room, team_count), team_count)
         card = self._card(interaction.guild, room.id, teams)
+        # Answered before waiting for the lock, which a slow redraw may hold for long.
+        await interaction.response.defer(thinking=True)
         async with self._lock:
             try:
-                sent = await interaction.response.send_message(
-                    view=card, allowed_mentions=ui.NO_MENTIONS
+                sent = await interaction.followup.send(
+                    view=card, allowed_mentions=ui.NO_MENTIONS, wait=True
                 )
             finally:
                 card.stop()  # see ui.post
             self.store.conn.execute(
                 "INSERT INTO teams_cards VALUES (?, ?, ?, ?, ?)",
-                (sent.message_id, interaction.channel_id, room.id, json.dumps(teams), time.time()),
+                (sent.id, interaction.channel_id, room.id, json.dumps(teams), time.time()),
             )
 
     async def shuffle_again(self, interaction: discord.Interaction) -> None:
@@ -153,10 +155,7 @@ class Teams:
             # A request that outlives the wait still lands, so what it shows is stored first.
             self._save(message_id, teams)
             try:
-                posted = await ui.within(
-                    NETWORK_TIMEOUT_SECONDS,
-                    ui.redraw(interaction.message, self._card(interaction.guild, room.id, teams)),
-                )
+                posted = await self._show(interaction.guild, interaction.message, room.id, teams)
             except TimeoutError:
                 raise ui.Refusal("디스코드가 느려요. 새 팀은 잠시 뒤 카드에 보여요.") from None
             except discord.DiscordException:
@@ -164,6 +163,30 @@ class Teams:
                 raise
             if not posted:
                 self.on_message_delete(message_id)
+
+    async def _show(
+        self,
+        guild: discord.Guild,
+        message: discord.Message | discord.PartialMessage,
+        room_id: int,
+        teams: list[list[int]],
+        *,
+        finished: bool = False,
+    ) -> bool:
+        """Redraw a card; call with the lock held. False when the message is gone."""
+
+        async def landed_late(posted: bool) -> None:
+            # It may have covered a newer card, which then has to be drawn again.
+            async with self._lock:
+                row = self.store.conn.execute(
+                    "SELECT teams FROM teams_cards WHERE message_id = ?", (message.id,)
+                ).fetchone()
+                latest = json.loads(row[0]) if row else teams
+                if posted and (latest, row is None) != (teams, finished):
+                    await self._show(guild, message, room_id, latest, finished=row is None)
+
+        card = self._card(guild, room_id, teams, finished=finished)
+        return await ui.within(NETWORK_TIMEOUT_SECONDS, ui.redraw(message, card), late=landed_late)
 
     # upkeep -------------------------------------------------------------
 
@@ -195,11 +218,9 @@ class Teams:
             channel = self.bot.get_channel(channel_id)
             if channel is None:
                 return  # the card was in the room itself
-            card = self._card(guild, room_id, json.loads(row[0]), finished=True)
+            message = channel.get_partial_message(message_id)
             try:
-                await ui.within(
-                    NETWORK_TIMEOUT_SECONDS, ui.redraw(channel.get_partial_message(message_id), card)
-                )
+                await self._show(guild, message, room_id, json.loads(row[0]), finished=True)
             except (discord.DiscordException, OSError) as exc:
                 log.warning("could not retire team card %s: %s", message_id, exc)
 

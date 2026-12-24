@@ -110,6 +110,16 @@ def _shorten_run(match: re.Match[str]) -> str:
     return match[1] * (1 if unicodedata.category(match[1]) == "So" else 3)
 
 
+def _without_hidden(text: str) -> str:
+    """Drop spoilers and code. Both are found in the original text, because removing one
+    first could uncover the inside of the other."""
+    shown = list(text)
+    for pattern in (r"\|\|.*?\|\|", r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)"):
+        for match in re.finditer(pattern, text, re.DOTALL):
+            shown[match.start() : match.end()] = " " * len(match[0])
+    return "".join(shown)
+
+
 def _speakable(text: str) -> bool:
     return any(unicodedata.category(c)[0] in "LN" or unicodedata.category(c) == "So" for c in text)
 
@@ -118,9 +128,7 @@ def spoken_text(content: str, resolve: Callable[[str, int], str] = lambda kind, 
     """What to say for a message; empty when there is nothing to say.
 
     `resolve` turns the kind of a mention ("@", "@&" or "#") and its ID into a name."""
-    # Spoilers first: a code block inside one must not swallow its closing bars.
-    text = re.sub(r"\|\|.*?\|\|", " ", content, flags=re.DOTALL)
-    text = re.sub(r"```.*?```", " ", text, flags=re.DOTALL)
+    text = _without_hidden(content)
     text = re.sub(r"\[([^\]]+)\]\(<?https?://[^)]*\)", r"\1", text)
     text = re.sub(r"<?(?:https?://|www\.|discord\.gg/)[^\s가-힣]+", " 링크 ", text)
     # Emoji names are mostly English file names, which sound like noise.
@@ -209,6 +217,8 @@ class Line:
     author_id: int
     name: str  # empty for a voice sample, which is said without a name
     text: str
+    room_id: int  # the only room it may be heard in
+    source: discord.TextChannel | None = None  # where it was written, unless in the room's chat
     script: str = ""
     audio: asyncio.Task[bytes | None] | None = field(default=None, repr=False)
 
@@ -227,6 +237,18 @@ def people(room: discord.VoiceChannel) -> int:
     return sum(1 for m in members if m is None or not m.bot)
 
 
+def _may_hear(line: Line, room: discord.VoiceChannel) -> bool:
+    """Everyone in the room must be able to read the channel the message comes from."""
+    if room.id != line.room_id:
+        return False
+    if line.source is None:
+        return True
+    if room.guild.unavailable:  # the list of who is in the room is empty then
+        return False
+    members = [room.guild.get_member(user_id) for user_id in room.voice_states]
+    return all(m is not None and (m.bot or line.source.permissions_for(m).view_channel) for m in members)
+
+
 class Reading:
     """The queue and the player for one voice connection."""
 
@@ -241,6 +263,8 @@ class Reading:
         self.guild = voice.guild
         self.card_channel_id: int = voice.channel.id
         self.message_id: int | None = None
+        # The room where the notice about Microsoft stands. Nothing is read anywhere else.
+        self.notified_room_id: int | None = None
         self.queue: deque[Line] = deque()
         self.task: asyncio.Task[None] | None = None
         self._added = asyncio.Event()
@@ -272,6 +296,23 @@ class Reading:
             return "empty"
         return "idle" if time.time() - self.used >= IDLE_SECONDS else None
 
+    @property
+    def open(self) -> bool:
+        """Whether messages may be read in the room the bot is in now."""
+        return self.room is not None and self.room.id == self.notified_room_id
+
+    def _allowed(self, line: Line) -> bool:
+        return self.open and _may_hear(line, self.room)
+
+    def recheck(self) -> None:
+        """Fall silent at once when the wrong people would hear what is waiting or playing."""
+        for line in [waiting for waiting in self.queue if not self._allowed(waiting)]:
+            self.queue.remove(line)
+            line.drop()
+        if self._current is not None and not self._allowed(self._current):
+            self._current.drop()
+            self.voice.stop()
+
     def add(self, line: Line) -> None:
         self.used = time.time()
         self.queue.append(line)
@@ -281,11 +322,13 @@ class Reading:
         self._added.set()
 
     def clear(self) -> None:
+        if self._current is not None:
+            self._current.drop()
         while self.queue:
             self.queue.pop().drop()
 
     def _prepare_next(self) -> None:
-        if self.queue:
+        if self.queue and self._allowed(self.queue[0]):
             before = self._current.speaker if self._current else self._last_speaker
             self._prepare(self.queue[0], before)
 
@@ -321,19 +364,23 @@ class Reading:
                     pass
                 continue
             line = self._current = self.queue.popleft()
-            self._prepare(line, self._last_speaker)
-            self._prepare_next()
-            audio = await line.audio
-            if audio is not None and await self._play(audio):
-                self._last_speaker = line.speaker
+            if self._allowed(line):
+                self._prepare(line, self._last_speaker)
+                self._prepare_next()
+                await asyncio.wait({line.audio})  # recheck() may cancel it
+                audio = None if line.audio.cancelled() else line.audio.result()
+                if audio is not None and await self._play(line, audio):
+                    self._last_speaker = line.speaker
             self._current = None
             self._prepare_next()
 
-    async def _play(self, audio: bytes) -> bool:
+    async def _play(self, line: Line, audio: bytes) -> bool:
         while not self.voice.is_connected():  # Discord sometimes moves a call to another server
             if self.ending() is not None:
                 return False
             await asyncio.sleep(1)
+        if not self._allowed(line):
+            return False
         done, loop = asyncio.Event(), asyncio.get_running_loop()
         errors: list[Exception] = []
 
@@ -342,22 +389,29 @@ class Reading:
                 errors.append(error)
             loop.call_soon_threadsafe(done.set)
 
+        source: discord.AudioSource | None = None
         try:
-            self.voice.play(discord.FFmpegOpusAudio(io.BytesIO(audio), pipe=True, bitrate=64), after=after)
+            source = discord.FFmpegOpusAudio(io.BytesIO(audio), pipe=True, bitrate=64)
+            self.voice.play(source, after=after)
+            give_up = time.monotonic() + PLAY_SECONDS
+            while not done.is_set():
+                try:
+                    await asyncio.wait_for(done.wait(), CHECK_SECONDS)
+                except TimeoutError:
+                    if self.ending() is not None or time.monotonic() >= give_up:
+                        return False
         except (discord.ClientException, OSError) as exc:
             log.warning("could not play: %s", exc)
             return False
-        give_up = time.monotonic() + PLAY_SECONDS
-        while not done.is_set():
-            try:
-                await asyncio.wait_for(done.wait(), CHECK_SECONDS)
-            except TimeoutError:
-                if self.ending() is not None or time.monotonic() >= give_up:
-                    self.voice.stop()
-                    return False
+        finally:
+            if source is not None and not done.is_set():
+                self.voice.stop()
+                # stop() alone leaves the player's thread waiting for an ffmpeg that hangs.
+                # In another thread, because cleaning up waits for the process to end.
+                loop.run_in_executor(None, source.cleanup)
         if errors:
             log.warning("playback failed: %s", type(errors[0]).__name__)
-        return not errors
+        return not errors and self._allowed(line)
 
 
 # cards ------------------------------------------------------------------
@@ -534,6 +588,8 @@ class TTS:
         access = room.permissions_for(room.guild.me)
         if not (access.view_channel and access.connect and access.speak):
             raise ui.Refusal("이 방에 들어가 말할 권한이 없어요. 관리자에게 알려 주세요.")
+        if not access.send_messages:
+            raise ui.Refusal("이 방 채팅에 안내를 올릴 권한이 없어서 읽을 수 없어요. 관리자에게 알려 주세요.")
         if room.type is discord.ChannelType.stage_voice:
             raise ui.Refusal("스테이지에서는 읽어 드릴 수 없어요. 일반 음성방에서 불러 주세요.")
         if room.user_limit and len(room.voice_states) >= room.user_limit and not access.move_members:
@@ -584,7 +640,10 @@ class TTS:
             reading.task.cancel()
             await asyncio.gather(reading.task, return_exceptions=True)
         reading.clear()
-        if reading.registered:  # a second disconnect would remove a newer connection
+        # Discord starting a new session makes discord.py forget a connection that still lives.
+        # A replacement must be left alone: disconnecting twice would remove it.
+        forgotten = reading.guild.voice_client is None and reading.voice.is_connected()
+        if reading.registered or forgotten:
             try:
                 await reading.voice.disconnect(force=True)
             except Exception:
@@ -601,10 +660,13 @@ class TTS:
         except NETWORK_ERRORS as exc:
             log.warning("could not finish the reading card: %s", exc or type(exc).__name__)
 
-    async def _post_card(self, reading: Reading, room: discord.VoiceChannel) -> None:
+    async def _post_card(self, reading: Reading, room: discord.VoiceChannel) -> bool:
+        """Reading starts only once this notice stands. False when it could not be posted."""
+
         async def keep(message: discord.Message) -> None:
             if self._reading is reading and reading.card_channel_id == room.id:
                 reading.message_id = message.id
+                reading.notified_room_id = room.id
                 self._save(reading)
             else:  # it arrived after reading ended or moved on
                 await self._finish_card(room.id, message.id, "asked")
@@ -617,6 +679,8 @@ class TTS:
             await keep(await ui.within(REQUEST_SECONDS, ui.post(room, card), late=keep))
         except NETWORK_ERRORS as exc:
             log.warning("could not post the reading card: %s", exc or type(exc).__name__)
+            return False
+        return True
 
     async def _check(self, reading: Reading) -> None:
         if self.bot.is_closed():
@@ -626,8 +690,10 @@ class TTS:
             await self._close(reading, reason)
         elif reading.room.id != reading.card_channel_id:
             old = reading.card_channel_id, reading.message_id
-            await self._post_card(reading, reading.room)
-            await self._finish_card(*old, "moved")
+            posted = await self._post_card(reading, reading.room)
+            if not posted:
+                await self._close(reading, "gone")
+            await self._finish_card(*old, "moved" if posted else "gone")
 
     # what members do ----------------------------------------------------
 
@@ -665,7 +731,9 @@ class TTS:
                 await self._close(self._reading, reason)
             await self._forget_old_card()
             reading = await self._join(room, time.time())
-            await self._post_card(reading, reading.room or room)
+            if not await self._post_card(reading, reading.room or room):
+                await self._close(reading, "gone")
+                raise ui.Refusal("방 채팅에 안내를 올리지 못해서 읽지 않았어요. 잠시 뒤 다시 불러 주세요.")
         return "읽어주기를 켰어요. 이 방 채팅에 글을 쓰면 읽어 드려요."
 
     async def _forget_old_card(self) -> None:
@@ -709,30 +777,36 @@ class TTS:
         reading, user_id = self._reading, interaction.user.id
         if reading is None or reading.room is None or user_id not in reading.room.voice_states:
             raise ui.Refusal("읽어주는 방에 들어가 있을 때 들어볼 수 있어요.")
+        if not reading.open:
+            raise ui.Refusal("읽을 준비를 하고 있어요. 잠시 뒤 다시 눌러 주세요.")
         if any(line.author_id == user_id and not line.name for line in reading.queue):
             raise ui.Refusal("곧 들려 드릴게요. 앞의 글을 먼저 읽고 있어요.")
-        reading.add(Line(user_id, "", SAMPLE))
+        reading.add(Line(user_id, "", SAMPLE, reading.room.id))
         await interaction.response.defer()
 
     # events -------------------------------------------------------------
 
     def on_message(self, message: discord.Message) -> None:
         reading = self._reading
-        if reading is None or reading.room is None or message.guild is None:
+        if reading is None or not reading.open or message.guild is None:
             return
         if message.author.bot or message.webhook_id is not None:
             return
         if message.type not in (discord.MessageType.default, discord.MessageType.reply):
             return
-        if message.channel.id != reading.room.id and (
-            message.channel.id != self.channel_id() or message.author.id not in reading.room.voice_states
-        ):
+        channel, room = message.channel, reading.room
+        in_room_chat = channel.id == room.id
+        if not in_room_chat and (channel.id != self.channel_id() or message.author.id not in room.voice_states):
             return
+        if {channel.id, getattr(channel, "parent_id", None)} & self.bot.tickets.all().keys():
+            return  # inquiries stay between the member and the administrators
         if message.content.lstrip().startswith((".", "/")):
             return
         text = message_text(message)
-        if text:
-            reading.add(Line(message.author.id, spoken_name(message.author.display_name), text))
+        name = spoken_name(message.author.display_name)
+        line = Line(message.author.id, name, text, room.id, None if in_room_chat else channel)
+        if text and _may_hear(line, room):
+            reading.add(line)
 
     async def on_voice(
         self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState
@@ -740,6 +814,8 @@ class TTS:
         """Also call this for the bot itself, so that it notices being moved at once."""
         if before.channel == after.channel or (self._reading is None and not self._lock.locked()):
             return
+        if self._reading is not None:
+            self._reading.recheck()  # before waiting for the lock: somebody may be listening
         async with self._lock:
             if self._reading is not None:
                 await self._check(self._reading)
@@ -766,7 +842,11 @@ class TTS:
             except ui.Refusal as exc:
                 log.warning("could not go back to the room: %s", exc)
             else:
-                reading.message_id = record["message"]
+                if record["message"] is None:  # stopped before the notice was posted
+                    if not await self._post_card(reading, reading.room or room):
+                        await self._close(reading, "gone")
+                    return
+                reading.message_id, reading.notified_room_id = record["message"], room.id
                 self._save(reading)
                 return
         await self._finish_card(record["channel"], record["message"], "gone")
@@ -781,7 +861,11 @@ class TTS:
         if not channel.permissions_for(channel.guild.me).view_channel:
             raise ui.Refusal(f"{channel.mention} 채널이 저에게 안 보여요. 채널 권한에서 봇에게 채널 보기를 켜 주세요.")
         self.store.set_setting(CHANNEL_KEY, str(channel.id))
-        await ui.reply(interaction, f"읽어주는 방에 있는 사람이 {channel.mention}에 쓴 글도 읽어요.")
+        await ui.reply(
+            interaction,
+            f"읽어주는 방에 있는 사람이 {channel.mention}에 쓴 글도 읽어요.\n"
+            "그 채널을 못 보는 사람이 방에 있으면 읽지 않아요.",
+        )
 
     def commands(self) -> list[app_commands.Command | app_commands.Group]:
         @app_commands.command(name="읽어줘", description="지금 있는 음성방에서 채팅 읽어주기를 켜고 꺼요")

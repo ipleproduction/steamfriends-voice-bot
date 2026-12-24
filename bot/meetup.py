@@ -41,6 +41,7 @@ MAX_SLOTS = 8
 NAMES_LENGTH = 1800  # characters of names per card, to stay below the text limit
 PINGS_PER_MESSAGE = 70
 LIST_SHOWN = 10
+REDRAW_RETRY_SECONDS = 600  # after Discord refused an edit
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meetup_events (
@@ -73,13 +74,18 @@ CREATE TABLE IF NOT EXISTS meetup_polls (
     ends_at REAL NOT NULL,
     state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'done', 'expired')),
     chosen INTEGER,
-    event_url TEXT
+    event_url TEXT,
+    passed INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS meetup_votes (
     poll_id INTEGER NOT NULL,
     user_id INTEGER NOT NULL,
     slot INTEGER NOT NULL,
     PRIMARY KEY (poll_id, user_id, slot)
+);
+CREATE TABLE IF NOT EXISTS meetup_stale (
+    id INTEGER PRIMARY KEY,
+    version INTEGER NOT NULL
 );
 """
 
@@ -605,8 +611,7 @@ class Meetups:
         self.conn = bot.store.conn
         self.clock = clock
         self.conn.executescript(SCHEMA)
-        # Cards whose message does not show the stored state yet.
-        self._stale: set[int] = set()
+        self._redraw_after: dict[int, float] = {}
         self._draw_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         self._confirming: set[int] = set()
 
@@ -677,7 +682,16 @@ class Meetups:
             self.conn.execute("DELETE FROM meetup_answers WHERE event_id = ?", (record_id,))
             self.conn.execute("DELETE FROM meetup_polls WHERE id = ?", (record_id,))
             self.conn.execute("DELETE FROM meetup_votes WHERE poll_id = ?", (record_id,))
-        self._stale.discard(record_id)
+            self.conn.execute("DELETE FROM meetup_stale WHERE id = ?", (record_id,))
+        self._redraw_after.pop(record_id, None)
+
+    def _touch(self, record_id: int) -> None:
+        """Mark a card as not showing the stored state; belongs in the same transaction."""
+        self.conn.execute(
+            "INSERT INTO meetup_stale (id, version) VALUES (?, 1)"
+            " ON CONFLICT(id) DO UPDATE SET version = version + 1",
+            (record_id,),
+        )
 
     def _seat_waiting(self, event_id: int) -> list[int]:
         """Give free seats to those who have waited longest; returns them."""
@@ -705,19 +719,21 @@ class Meetups:
     async def _draw(self, record_id: int) -> bool:
         """Bring a card up to date. False when it was deleted; its record goes too.
 
-        Presses that queue up here share one edit. Raises when Discord is unreachable; the
-        card then stays marked and tick() tries again."""
-        self._stale.add(record_id)
+        Presses that queue up here share one edit. Raises when Discord is unreachable. The
+        card stays marked until an edit succeeds, and tick() tries again."""
+        self._touch(record_id)
         lock = self._draw_locks.setdefault(record_id, asyncio.Lock())
         async with lock:
             event = self.event(record_id)
             record = event or self.poll(record_id)
             if record is None:
-                self._stale.discard(record_id)
+                self._forget(record_id)
                 return False
-            if record_id not in self._stale:
+            stale = self.conn.execute(
+                "SELECT version FROM meetup_stale WHERE id = ?", (record_id,)
+            ).fetchone()
+            if stale is None:
                 return True
-            self._stale.discard(record_id)
             card = (
                 EventCard(self, event, self._guild())
                 if event
@@ -729,12 +745,18 @@ class Meetups:
             except Exception as exc:
                 if isinstance(exc, discord.HTTPException) and exc.status < 500:
                     log.warning("could not redraw card %s: %s", record_id, exc)
+                    self._redraw_after[record_id] = self.clock() + REDRAW_RETRY_SECONDS
                     return True
-                self._stale.add(record_id)
                 raise
             if not there:
                 self._forget(record_id)
-            return there
+                return False
+            self._redraw_after.pop(record_id, None)
+            # A change made during the edit has raised the version and keeps the mark.
+            self.conn.execute(
+                "DELETE FROM meetup_stale WHERE id = ? AND version = ?", (record_id, stale[0])
+            )
+            return True
 
     async def _show(self, record_id: int) -> None:
         """_draw for presses: the answer is stored already, so a failure is not theirs."""
@@ -743,15 +765,24 @@ class Meetups:
         except Exception:
             log.warning("card %s will be redrawn later", record_id, exc_info=True)
 
-    async def _ping(self, event_id: int, text: str, user_ids: list[int]) -> None:
-        """Tell people once, in the event's thread, or in its channel when that fails."""
-        event = self.event(event_id)
-        if event is None:
-            return
-        for start in range(0, len(user_ids), PINGS_PER_MESSAGE):
-            await self._send_notice(event, text, user_ids[start : start + PINGS_PER_MESSAGE])
+    async def _ping(self, event_id: int, text: str, user_ids: list[int], state: str = "open") -> bool:
+        """Tell people once, in the event's thread, or in its channel when that fails.
 
-    async def _send_notice(self, event: Event, text: str, user_ids: list[int]) -> None:
+        Only those the news still concerns: waiting for Discord gave them time to withdraw.
+        False when Discord refused every message, so that nobody heard."""
+        results = []
+        for start in range(0, len(user_ids), PINGS_PER_MESSAGE):
+            event = self.event(event_id)
+            if event is None or event.state != state:
+                break
+            concerned = event.who("yes", "wait") if state == "cancelled" else event.who("yes")
+            chunk = [u for u in user_ids[start : start + PINGS_PER_MESSAGE] if u in concerned]
+            if chunk:
+                results.append(await self._send_notice(event, text, chunk))
+        return not results or any(results)
+
+    async def _send_notice(self, event: Event, text: str, user_ids: list[int]) -> bool:
+        """False when it certainly was not posted."""
         mentions = discord.AllowedMentions(
             everyone=False, roles=False, users=[discord.Object(id=user_id) for user_id in user_ids]
         )
@@ -760,11 +791,12 @@ class Meetups:
             try:
                 channel = self.bot.get_partial_messageable(channel_id)
                 await channel.send(content, allowed_mentions=mentions)
-                return
+                return True
             except Exception as exc:
                 log.warning("could not ping for meetup %s in %s: %s", event.id, channel_id, exc)
                 if not isinstance(exc, discord.HTTPException) or exc.status >= 500:
-                    return  # it may have been posted: no second try
+                    return True  # it may have been posted: no second try
+        return False
 
     async def _ping_seated(self, event_id: int, user_ids: list[int]) -> None:
         text = "🎉 자리가 나서 대기에서 참석으로 옮겼어요. 못 오면 카드에서 바꿔 주세요."
@@ -786,8 +818,14 @@ class Meetups:
         return channel
 
     async def _post_event(
-        self, channel: discord.abc.Messageable, plan: Plan, creator_id: int, attending: list[int]
+        self,
+        channel: discord.abc.Messageable,
+        plan: Plan,
+        creator_id: int,
+        attending: list[int],
+        poll_id: int | None = None,
     ) -> Event:
+        """Post and store an event, closing the poll it comes from in the same step."""
         assert plan.starts_at is not None
         now = self.clock()
         day_done, hour_done = (int(now >= plan.starts_at - lead) for _, lead, _ in REMINDERS)
@@ -807,7 +845,13 @@ class Meetups:
                 "INSERT INTO meetup_answers (event_id, user_id, answer) VALUES (?, ?, 'yes')",
                 [(message.id, user_id) for user_id in attending],
             )
-        event = replace(draft, id=message.id)
+            event = replace(draft, id=message.id)
+            if poll_id is not None:
+                self.conn.execute(
+                    "UPDATE meetup_polls SET state = 'done', chosen = ?, event_url = ? WHERE id = ?",
+                    (int(plan.starts_at), self.url(event), poll_id),
+                )
+                self._touch(poll_id)
         if not isinstance(channel, discord.Thread):
             try:
                 thread = await message.create_thread(
@@ -866,6 +910,7 @@ class Meetups:
                     "INSERT INTO meetup_answers (event_id, user_id, answer) VALUES (?, ?, ?)",
                     (event_id, user_id, stored),
                 )
+            self._touch(event_id)
             seated = self._seat_waiting(event_id)
         await _acknowledge(interaction)
         await self._show(event_id)
@@ -900,6 +945,7 @@ class Meetups:
                     "UPDATE meetup_events SET starts_at = ?, day_done = ?, hour_done = ? WHERE id = ?",
                     (starts_at, *(int(now >= starts_at - lead) for _, lead, _ in REMINDERS), event_id),
                 )
+            self._touch(event_id)
             seated = self._seat_waiting(event_id)
         await _acknowledge(interaction, ephemeral=True, thinking=True)
         await self._show(event_id)
@@ -920,10 +966,12 @@ class Meetups:
         _may_manage(interaction, event.creator_id)
         await interaction.response.edit_message(view=ui.card("🚫 일정을 취소했어요", color=ui.QUIET))
         event = self._open_event(event_id)  # answers may have come in meanwhile
-        self.conn.execute("UPDATE meetup_events SET state = 'cancelled' WHERE id = ?", (event_id,))
+        with self.store.transaction():
+            self.conn.execute("UPDATE meetup_events SET state = 'cancelled' WHERE id = ?", (event_id,))
+            self._touch(event_id)
         await self._show(event_id)
         others = [user_id for user_id in event.who("yes", "wait") if user_id != interaction.user.id]
-        await self._ping(event_id, "🚫 일정이 취소됐어요.", others)
+        await self._ping(event_id, "🚫 일정이 취소됐어요.", others, state="cancelled")
 
     # poll buttons -------------------------------------------------------
 
@@ -938,6 +986,10 @@ class Meetups:
             raise
         now = self.clock()
         chosen = [slot for slot in poll.slots if slot in slots and slot > now]
+        if slots and not chosen:
+            await interaction.response.defer()
+            await self._show(poll_id)
+            raise ui.Refusal("이미 지난 날짜예요. 남은 날짜에서 다시 골라 주세요.")
         with self.store.transaction():
             self.conn.execute(
                 "DELETE FROM meetup_votes WHERE poll_id = ? AND user_id = ?", (poll_id, user_id)
@@ -946,6 +998,7 @@ class Meetups:
                 "INSERT INTO meetup_votes (poll_id, user_id, slot) VALUES (?, ?, ?)",
                 [(poll_id, user_id, slot) for slot in chosen],
             )
+            self._touch(poll_id)
         await _acknowledge(interaction)
         await self._show(poll_id)
 
@@ -967,17 +1020,12 @@ class Meetups:
             await interaction.response.defer(ephemeral=True, thinking=True)
             voters = poll.voters(slot)
             plan = Plan(poll.title, slot, place)
-            event = await self._post_event(interaction.channel, plan, poll.creator_id, voters)
-            url = self.url(event)
-            self.conn.execute(
-                "UPDATE meetup_polls SET state = 'done', chosen = ?, event_url = ? WHERE id = ?",
-                (slot, url, poll_id),
-            )
+            event = await self._post_event(interaction.channel, plan, poll.creator_id, voters, poll_id)
         finally:
             self._confirming.discard(poll_id)
         await self._show(poll_id)
         await self._ping(event.id, "📌 날짜가 정해졌어요. 이날 된다고 해서 참석으로 넣어 뒀어요.", voters)
-        await ui.reply(interaction, f"날짜를 확정하고 일정을 올렸어요. [카드 보기]({url})")
+        await ui.reply(interaction, f"날짜를 확정하고 일정을 올렸어요. [카드 보기]({self.url(event)})")
 
     # server events ------------------------------------------------------
 
@@ -1009,6 +1057,8 @@ class Meetups:
                     "DELETE FROM meetup_votes WHERE poll_id = ? AND user_id = ?", (poll_id, user_id)
                 ).rowcount
             ]
+            for record_id in (*seated, *polls):
+                self._touch(record_id)
         for record_id in (*seated, *polls):
             await self._show(record_id)
             await self._ping_seated(record_id, seated.get(record_id, []))
@@ -1029,8 +1079,9 @@ class Meetups:
                 await job(record_id)
             except Exception:
                 log.exception("meetup record %s failed", record_id)
-        for record_id in list(self._stale):
-            await self._show(record_id)
+        for (record_id,) in self.conn.execute("SELECT id FROM meetup_stale").fetchall():
+            if self.clock() >= self._redraw_after.get(record_id, 0):
+                await self._show(record_id)
         old = self.clock() - KEEP_SECONDS
         for table, column in (("meetup_events", "starts_at"), ("meetup_polls", "ends_at")):
             rows = self.conn.execute(
@@ -1062,7 +1113,9 @@ class Meetups:
             return
         now = self.clock()
         if now >= event.starts_at + CLOSE_AFTER_SECONDS:
-            self.conn.execute("UPDATE meetup_events SET state = 'done' WHERE id = ?", (event_id,))
+            with self.store.transaction():
+                self.conn.execute("UPDATE meetup_events SET state = 'done' WHERE id = ?", (event_id,))
+                self._touch(event_id)
             await self._draw(event_id)
             return
         for column, lead, grace in REMINDERS:
@@ -1080,21 +1133,50 @@ class Meetups:
             self.conn.execute(f"UPDATE meetup_events SET {column} = 1 WHERE id = ?", (event_id,))
             if now <= due + grace:
                 text = "⏰ 곧 시작해요." if column == "hour_done" else "📅 하루 앞으로 다가왔어요."
-                await self._ping(event_id, text, current.who("yes"))
+                if not await self._ping(event_id, text, current.who("yes")):
+                    # Try again until the grace is over, unless the time was changed meanwhile.
+                    self.conn.execute(
+                        f"UPDATE meetup_events SET {column} = 0 WHERE id = ? AND starts_at = ?",
+                        (event_id, event.starts_at),
+                    )
 
     async def _tick_poll(self, poll_id: int) -> None:
         poll = self.poll(poll_id)
-        if poll is None or poll_id in self._confirming or poll.best(self.clock()) is not None:
+        if poll is None or poll.state != "open" or poll_id in self._confirming:
             return
-        self.conn.execute(
-            "UPDATE meetup_polls SET state = 'expired' WHERE id = ? AND state = 'open'", (poll_id,)
-        )
-        await self._draw(poll_id)
+        passed = sum(slot <= self.clock() for slot in poll.slots)
+        with self.store.transaction():
+            changed = self.conn.execute(
+                "UPDATE meetup_polls SET passed = ?, state = ? WHERE id = ? AND passed != ?",
+                (passed, "expired" if passed == len(poll.slots) else "open", poll_id, passed),
+            ).rowcount
+            if changed:
+                self._touch(poll_id)
+        if changed:
+            await self._draw(poll_id)
 
     # commands -----------------------------------------------------------
 
     def commands(self) -> list[app_commands.Command | app_commands.Group]:
         return [_member_group(self), _admin_group(self)]
+
+
+async def _may_see(
+    channel: discord.abc.GuildChannel | discord.Thread | None, member: discord.Member
+) -> bool:
+    if channel is None or (isinstance(channel, discord.Thread) and channel.parent is None):
+        return False
+    permissions = channel.permissions_for(member)
+    if not permissions.view_channel:
+        return False
+    if not isinstance(channel, discord.Thread) or not channel.is_private() or permissions.manage_threads:
+        return True
+    # permissions_for only looks at the parent channel, and the member cache has gaps.
+    try:
+        await channel.fetch_member(member.id)
+    except discord.HTTPException:
+        return False
+    return True
 
 
 def _member_group(meetups: Meetups) -> app_commands.Group:
@@ -1116,15 +1198,16 @@ def _member_group(meetups: Meetups) -> app_commands.Group:
 
     @group.command(name="목록", description="다가오는 일정 보기")
     async def list_command(interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        upcoming = meetups.upcoming()
         # Not the titles of meetups in channels this member cannot see.
-        channels = {e.channel_id: meetups.bot.get_channel(e.channel_id) for e in meetups.upcoming()}
         visible = {
             channel_id
-            for channel_id, channel in channels.items()
-            if channel is not None and channel.permissions_for(interaction.user).view_channel
+            for channel_id in {e.channel_id for e in upcoming}
+            if await _may_see(meetups.bot.get_channel(channel_id), interaction.user)
         }
-        events = [e for e in meetups.upcoming() if e.channel_id in visible]
-        await interaction.response.send_message(
+        events = [e for e in upcoming if e.channel_id in visible]
+        await interaction.followup.send(
             view=list_card(events, meetups.url), ephemeral=True, allowed_mentions=ui.NO_MENTIONS
         )
 

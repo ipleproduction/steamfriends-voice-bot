@@ -142,10 +142,12 @@ def _with_part(part: str, hour: int) -> int:
         if hour > 12:
             raise ui.Refusal(START_HELP)
         return hour % 12
-    if hour > 12 or hour == 0:
-        return hour
     if part == "밤" and (hour == 12 or hour <= 4):
         return 24 + hour % 12  # after midnight, on the night of that day
+    if hour == 0 or (part == "저녁" and hour == 12):
+        raise ui.Refusal(START_HELP)
+    if hour > 12:
+        return hour
     if part in ("점심", "낮") and hour == 11:
         return 11
     return hour % 12 + 12
@@ -691,7 +693,7 @@ class Parties:
     async def _advance(self, party_id: int, guild: discord.Guild) -> None:
         now = time.time()
         promoted: list[int] = []
-        starting = False
+        due = starting = False
         async with self._lock:
             found = self._select("id = ?", party_id)
             if not found:
@@ -702,15 +704,20 @@ class Parties:
                     self._update(party.id, status="finished", dirty=1)
                 else:
                     promoted = self._drop_missing(party, guild)
-                    if now >= party.starts_at and not party.start_pinged:
-                        # Stored first: a restart may lose this ping but never repeats it.
-                        self._update(party.id, start_pinged=1)
-                        starting = now - party.starts_at <= START_PING_LIMIT_SECONDS
+                    due = now >= party.starts_at and not party.start_pinged
+                    starting = due and now - party.starts_at <= START_PING_LIMIT_SECONDS
             party = self._select("id = ?", party_id)[0]
-            if party.dirty:
-                await self._draw(party.id)
+            drawn = True
+            if party.dirty or starting:
+                # Before a start is announced this also finds out whether the card still exists.
+                drawn = await self._draw(party.id)
             if party.status != "open" or not self._select("id = ?", party_id):
                 return
+            if starting and not drawn:
+                due = starting = False  # not sure about the card: the next tick tries again
+            if due:
+                # Stored first: a restart may lose this ping but never repeats it.
+                self._update(party.id, start_pinged=1)
             seated = self.people(party.id)[: party.size]
         await self._ping_promoted(party, promoted)
         if starting:

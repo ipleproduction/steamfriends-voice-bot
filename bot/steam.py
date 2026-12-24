@@ -363,8 +363,8 @@ class Steam:
         appid, title = self._game_of(interaction)
         await interaction.response.defer(ephemeral=True)
         game = await self.api.game(appid)
-        percent = game.price.percent if game is not None and game.price is not None else 0
-        await ui.reply(interaction, self.toggle_wish(interaction.user.id, appid, title, percent))
+        price = game.price if game is not None else None
+        await ui.reply(interaction, self.toggle_wish(interaction.user.id, appid, title, price))
 
     async def press_party(self, interaction: discord.Interaction) -> None:
         _, title = self._game_of(interaction)
@@ -375,9 +375,9 @@ class Steam:
 
     # wishes -------------------------------------------------------------
 
-    def toggle_wish(self, user_id: int, appid: int, title: str, percent: int) -> str:
-        """No await in here, so two presses cannot mix. `percent` is the discount the member
-        sees right now, which needs no alert."""
+    def toggle_wish(self, user_id: int, appid: int, title: str, price: Price | None) -> str:
+        """No await in here, so two presses cannot mix. A current discount needs no alert, but
+        the card may be older than it, so the answer has to name it."""
         db, name = self.store.conn, ui.plain(title)
         removed = db.execute(
             "DELETE FROM steam_wishes WHERE user_id = ? AND appid = ?", (user_id, appid)
@@ -386,10 +386,16 @@ class Steam:
             return f"{name} 찜을 풀었어요."
         if len(self.wishes(user_id)) >= MAX_WISHES:
             return f"찜은 {MAX_WISHES}개까지 할 수 있어요. `/찜`에서 몇 개 빼 주세요."
+        percent = price.percent if price is not None else 0
         db.execute(
             "INSERT INTO steam_wishes VALUES (?, ?, ?, ?, ?)",
             (user_id, appid, title, percent, self._clock() if percent else 0),
         )
+        if price is not None and percent:
+            return (
+                f"{name} 찜했어요. 지금 할인 중이에요: {price_text(price)}\n"
+                "더 크게 할인하거나 다음 할인이 시작되면 알려드려요. 목록은 `/찜`에서 봐요."
+            )
         return f"{name} 찜했어요. {MIN_PERCENT}% 이상 할인하면 알려드려요. 목록은 `/찜`에서 봐요."
 
     def wishes(self, user_id: int) -> list[tuple[int, str]]:

@@ -10,6 +10,7 @@ import pytest
 
 from bot import tts as module
 from bot import ui
+from bot.tickets import TICKETS_KEY, Tickets
 from bot.tts import (
     CHANNEL_KEY,
     MAX_QUEUE,
@@ -30,15 +31,22 @@ def http_error(cls=discord.HTTPException, status=400):
 
 
 class Source(discord.AudioSource):
+    made: list = []
+
     def __init__(self, source, *, bitrate=None, pipe=False):
         assert pipe and hasattr(source, "read")
-        self.data = source.read()
+        self.data, self.cleaned = source.read(), False
+        self.made.append(self)
+
+    def cleanup(self):
+        self.cleaned = True
 
 
 class VoiceClient:
     def __init__(self, room):
         self.channel, self.connected, self.playing, self.played = room, True, None, []
         self.hold = False  # keep playing until released
+        self.stuck = False  # stop() does not end a read that hangs
 
     @property
     def guild(self):
@@ -63,6 +71,8 @@ class VoiceClient:
             after(None)
 
     def stop(self):
+        if self.stuck:
+            self.playing = None
         self.release()
 
     async def disconnect(self, *, force=False):
@@ -95,11 +105,14 @@ class Room:
         self.type, self.user_limit = discord.ChannelType.voice, 0
         self.voice_states, self.sent, self.edits, self.gone = {}, [], [], set()
         self.permissions, self.connect_error, self.send_error = discord.Permissions.all(), None, None
+        self.hidden_from, self.parent_id = set(), None
         guild.channels[id] = self
 
     def permissions_for(self, member):
-        assert member is self.guild.me
-        return self.permissions
+        assert isinstance(member, Member)
+        if member is self.guild.me:
+            return self.permissions
+        return discord.Permissions(view_channel=member.id not in self.hidden_from)
 
     async def connect(self, *, timeout=30.0, reconnect=True, self_deaf=False, self_mute=False):
         if self.guild.voice_client:
@@ -221,6 +234,7 @@ class Engine:
 class Bot:
     def __init__(self, store, guild):
         self.store, self.guild, self.closed = store, guild, False
+        self.tickets = Tickets(self)
 
     def get_channel(self, id, /):
         return self.guild.channels.get(id)
@@ -281,7 +295,11 @@ async def start(env, user=None):
         ("아 진짜아아아아아아", "아 진짜아아아"),
         ("1000000원", "1000000원"),
         ("👍👍👍👍👍", "👍"),
-        ("**굵게** ~~취소~~ `코드`", "굵게 취소 코드"),
+        ("**굵게** ~~취소~~ `코드`", "굵게 취소"),
+        ("인증번호는 `123456`", "인증번호는"),
+        ("``a ` b`` 끝", "끝"),
+        ("||비밀 `|| 코드` 끝", "끝"),
+        ("```a||b``` 가운데 ```c||d``` 끝", "끝"),
         ("> 인용\n# 제목\n- 목록", "인용 제목 목록"),
         ("@everyone 모여요", "모두 모여요"),
         ("<t:1700000000:R> 시작", "시작"),
@@ -306,7 +324,7 @@ def test_names_are_pronounceable():
 
 async def test_mentions_and_attachments(env):
     said = []
-    env.tts._reading = types.SimpleNamespace(room=env.room, add=said.append)
+    env.tts._reading = types.SimpleNamespace(room=env.room, open=True, add=said.append)
     photo = types.SimpleNamespace(content_type="image/png")
     clip = types.SimpleNamespace(content_type="video/mp4")
     text = "<@10> <@!404> <@&77> <#2>"
@@ -354,7 +372,9 @@ async def test_refusals(env):
 async def test_problems_with_joining(env):
     env.room.permissions = discord.Permissions(view_channel=True, connect=True)
     assert "권한" in (await start(env)).said[0]
-    env.room.permissions = discord.Permissions(view_channel=True, connect=True, speak=True)
+    env.room.permissions = discord.Permissions(
+        view_channel=True, connect=True, speak=True, send_messages=True
+    )
     env.room.user_limit = 1
     assert "꽉" in (await start(env)).said[0]
     env.room.user_limit = 0
@@ -367,10 +387,23 @@ async def test_problems_with_joining(env):
     assert env.tts._reading is None
 
 
-async def test_a_card_that_cannot_be_posted_does_not_stop_reading(env):
-    env.room.send_error = http_error()
-    await start(env)
-    assert env.tts.is_on(1)
+async def test_nothing_is_read_without_the_notice(env, monkeypatch):
+    env.room.permissions = discord.Permissions(view_channel=True, connect=True, speak=True)
+    assert "안내" in (await start(env)).said[0] and env.guild.voice_client is None
+    env.room.permissions = discord.Permissions.all()
+    env.room.send_error = http_error(discord.Forbidden, 403)
+    assert "안내" in (await start(env)).said[0]
+    assert env.tts._reading is None and env.guild.voice_client is None
+    # Messages written while the notice is on its way are not sent anywhere either.
+    env.room.send_error = None
+    starting = asyncio.create_task(start(env))
+    await until(lambda: env.tts._reading is not None)
+    env.tts.on_message(message(env.member, env.room, "너무 일러요"))
+    with pytest.raises(ui.Refusal):
+        await env.tts.try_voice(Press(env.member))
+    await starting
+    await asyncio.sleep(0.03)
+    assert env.tts.is_on(1) and env.tts.engine.asked == []
 
 
 async def test_stop_button(env):
@@ -523,6 +556,101 @@ async def test_being_moved(env):
     assert json.loads(env.store.get_setting(READING_KEY))["channel"] == 2
 
 
+def move_bot(env):
+    voice = env.guild.voice_client
+    env.other.voice_states[BOT] = env.room.voice_states.pop(BOT)
+    voice.channel = env.other
+    return env.tts.on_voice(env.guild.me, state(env.room), state(env.other))
+
+
+async def test_moving_discards_what_the_old_room_wrote(env):
+    Member(env.guild, 12).place(env.other)
+    await start(env)
+    voice = env.guild.voice_client
+    voice.hold = True
+    env.tts.on_message(message(env.member, env.room, "지금 말하는 비밀"))
+    await until(lambda: voice.playing)
+    env.tts.on_message(message(env.member, env.room, "기다리는 비밀"))
+    async with env.tts._lock:  # silence must not wait for whoever holds the lock
+        moving = asyncio.create_task(move_bot(env))
+        await until(lambda: voice.playing is None)
+        env.tts.on_message(message(env.member, env.other, "안내 전"))
+    await moving
+    voice.hold = False
+    env.tts.on_message(message(env.guild.members[12], env.other, "새 방"))
+    await until(lambda: len(voice.played) == 2)
+    assert voice.played[1] == "친구12님, 새 방" and env.tts.is_on(2)
+
+
+async def test_moving_to_a_room_without_the_notice_stops(env):
+    Member(env.guild, 12).place(env.other)
+    env.other.send_error = http_error(discord.Forbidden, 403)
+    await start(env)
+    await move_bot(env)
+    assert env.tts._reading is None and env.guild.voice_client is None
+
+
+async def test_private_channels_are_not_read_to_others(env):
+    source = Room(env.guild, 3)
+    env.store.set_setting(CHANNEL_KEY, "3")
+    friend = Member(env.guild, 11)
+    source.hidden_from = {11}
+    await start(env)
+    voice = env.guild.voice_client
+    voice.hold = True
+    env.tts.on_message(message(env.member, source, "하나"))
+    env.tts.on_message(message(env.member, source, "둘"))
+    await until(lambda: voice.playing)
+    await env.tts.on_voice(*friend.place(env.room))
+    assert voice.playing is None and not env.tts._reading.queue
+    env.tts.on_message(message(env.member, source, "셋"))
+    voice.hold = False
+    env.tts.on_message(message(env.member, env.room, "방 채팅"))
+    await until(lambda: len(voice.played) == 2)
+    assert voice.played[1].endswith("방 채팅") and "셋" not in env.tts.engine.asked
+
+
+@pytest.mark.parametrize("is_thread", [False, True])
+async def test_inquiries_are_never_read(env, is_thread):
+    source = Room(env.guild, 3)
+    source.parent_id = 4 if is_thread else None
+    env.store.set_setting(CHANNEL_KEY, "3")
+    env.store.set_setting(TICKETS_KEY, json.dumps({4 if is_thread else 3: {"owner": 10, "open": True}}))
+    await start(env)
+    env.tts.on_message(message(env.member, source, "신분증"))
+    assert not env.tts._reading.queue and env.tts.engine.asked == []
+
+
+async def test_forgotten_connection_is_closed(env):
+    """After a new gateway session discord.py no longer lists a connection that still lives."""
+    await start(env)
+    voice, env.guild.voice_client = env.guild.voice_client, None
+    await until(lambda: env.room.edits)
+    assert not voice.connected
+    await start(env)
+    old, new = env.guild.voice_client, VoiceClient(env.room)
+    env.guild.voice_client = new
+    await until(lambda: env.tts._reading is None and len(env.room.edits) == 2)
+    assert old.connected and new.connected and env.guild.voice_client is new
+
+
+@pytest.mark.parametrize("why", ["timeout", "stopped", "rejected"])
+async def test_stuck_player_is_cleaned_up(env, monkeypatch, why):
+    monkeypatch.setattr(Source, "made", [])
+    await start(env)
+    voice = env.guild.voice_client
+    voice.hold = voice.stuck = True
+    if why == "timeout":
+        monkeypatch.setattr(module, "PLAY_SECONDS", 0)
+    elif why == "rejected":
+        voice.playing = lambda error: None
+    env.tts.on_message(message(env.member, env.room, "멈춤"))
+    await until(lambda: Source.made)
+    if why == "stopped":
+        await env.tts.stop(Press(env.member))
+    await until(lambda: Source.made[0].cleaned)
+
+
 async def test_deleted_card_and_deleted_room(env):
     await start(env)
     env.room.gone.add(101)
@@ -555,6 +683,13 @@ async def test_goes_back_to_the_room_after_a_restart(env):
     await start(env)
     assert env.room.edits[0][0] == 101
     env.tts._reading = None
+
+
+async def test_restart_before_the_notice_posts_it(env):
+    record = {"channel": 1, "message": None, "used": time.time()}
+    env.store.set_setting(READING_KEY, json.dumps(record))
+    await env.tts.tick(env.guild)
+    assert env.tts._reading.open and len(env.room.sent) == 1
 
 
 @pytest.mark.parametrize("why", ["old", "empty", "error"])
@@ -596,7 +731,7 @@ async def test_choosing_and_trying_a_voice(env):
     await start(env)
     await env.tts.try_voice(Press(env.member))
     await until(lambda: env.guild.voice_client.played == [module.SAMPLE])
-    env.tts._reading.queue.append(Line(10, "", module.SAMPLE))
+    env.tts._reading.queue.append(Line(10, "", module.SAMPLE, 1))
     with pytest.raises(ui.Refusal):
         await env.tts.try_voice(Press(env.member))
 

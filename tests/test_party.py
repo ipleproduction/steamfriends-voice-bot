@@ -190,6 +190,9 @@ def buttons(view):
         ("오늘 밤 12시", (24, 20, 0), (25, 0, 0)),
         ("밤 1시", (24, 20, 0), (25, 1, 0)),
         ("밤 1시", (24, 0, 30), (24, 1, 0)),
+        ("내일 밤 0시", (24, 15, 0), (26, 0, 0)),
+        ("내일 밤 12시", (24, 15, 0), (26, 0, 0)),
+        ("내일 0시", (24, 15, 0), (25, 0, 0)),
         ("오늘 새벽 1시", (24, 22, 0), (25, 1, 0)),
         ("저녁 8시 30분쯤", (24, 14, 0), (24, 20, 30)),
         ("토요일 8시", (24, 20, 0), (26, 20, 0)),
@@ -207,7 +210,7 @@ def test_start_times(text, now, expected):
 
 
 @pytest.mark.parametrize(
-    "text", ["", "이따가", "저녁", "25시", "9:75", "24:30", "오전 15시", "뒤", "반뒤", "99시간 뒤", "9시 10시"]
+    "text", ["", "이따가", "저녁", "25시", "9:75", "24:30", "오전 15시", "오후 0시", "저녁 12시", "뒤", "반뒤", "99시간 뒤", "9시 10시"]
 )
 def test_unclear_start_times_are_refused_with_an_example(text):
     with pytest.raises(ui.Refusal, match="내일 8시"):
@@ -422,6 +425,29 @@ async def test_old_start_is_not_announced_and_now_is_not_either(env):
     clock.set(late.starts_at)
     await parties.tick(guild)
     assert not channel.pings
+
+
+async def test_no_start_ping_for_a_card_deleted_during_downtime(env):
+    parties, channel, guild, clock = env
+    party = await make(env)
+    await press(env, party, "join", 2)
+    channel.cards.clear()
+    clock.set(party.starts_at + 30)
+    await parties.tick(guild)
+    assert not channel.pings and not parties._select("1")
+
+
+async def test_start_ping_waits_for_a_reachable_card(env):
+    parties, channel, guild, clock = env
+    party = await make(env)
+    clock.set(party.starts_at + 30)
+    channel.edit_error = http_error()
+    await parties.tick(guild)
+    assert not channel.pings
+    channel.edit_error = None
+    await parties.tick(guild)
+    await parties.tick(guild)
+    assert len(channel.pings) == 1
 
 
 async def test_leavers_are_dropped_but_not_during_an_outage(env):

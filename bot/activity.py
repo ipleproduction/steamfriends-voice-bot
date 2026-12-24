@@ -43,6 +43,14 @@ CREATE TABLE IF NOT EXISTS activity_messages (
     last_at REAL NOT NULL,
     PRIMARY KEY (user_id, day)
 );
+-- Voice totals of finished days, taken from segments. last_at is when the member left.
+CREATE TABLE IF NOT EXISTS activity_voice (
+    user_id INTEGER NOT NULL,
+    day INTEGER NOT NULL,
+    seconds REAL NOT NULL,
+    last_at REAL NOT NULL,
+    PRIMARY KEY (user_id, day)
+);
 CREATE TABLE IF NOT EXISTS activity_carry (
     user_id INTEGER PRIMARY KEY,
     day INTEGER NOT NULL,
@@ -68,6 +76,8 @@ QUIET_KEY = "activity_quiet"  # JSON of QuietRule
 WEEKLY_KEY = "activity_weekly_day"
 DIGEST_KEY = "activity_digest_day"
 QUIET_RUN_KEY = "activity_quiet_run_day"
+VOICE_KEY = "activity_voice_until"  # first day not yet in activity_voice
+REMOVAL_KEY = "activity_removal_day"
 QUIET_CARD_KEY = "activity_quiet_card_day"
 
 DAY = 86400
@@ -292,9 +302,10 @@ class RankCard(ui.Card):
 
     def _switch(self, tab: str) -> Any:
         async def switch(interaction: discord.Interaction) -> None:
+            await interaction.response.defer()
             view = RankCard(self.activity, tab, self.activity.board(interaction.guild, tab))
             try:
-                await interaction.response.edit_message(view=view, allowed_mentions=ui.NO_MENTIONS)
+                await interaction.edit_original_response(view=view, allowed_mentions=ui.NO_MENTIONS)
             finally:
                 view.stop()
 
@@ -405,6 +416,9 @@ class QuietRow:
     problem_told: int | None
 
 
+OpenVoice = dict[tuple[int, int], tuple[float, float]]
+
+
 class Activity:
     def __init__(self, bot: VoiceBot) -> None:
         self.bot = bot
@@ -418,9 +432,6 @@ class Activity:
         # Role changes of quiet members, one at a time: a message can arrive while the
         # daily run is giving its author the role.
         self._lock = asyncio.Lock()
-        # Voice seconds of finished days, which no longer change. Rebuilt after a restart.
-        self._voice: dict[int, dict[int, float]] = {}
-        self._voice_until = self.first_day
         self._retry_at: dict[str, float] = {}
         self._shared_at: dict[int, float] = {}
 
@@ -440,6 +451,7 @@ class Activity:
             or message.webhook_id is not None
             or message.is_system()
             or message.type is discord.MessageType.poll_result
+            or self._private(message.channel)
         ):
             return
         # The message's own time: after a reconnect Discord delivers older ones.
@@ -454,38 +466,64 @@ class Activity:
         if row is not None and not (row.role_id and row.problem):
             await self._restore(message.guild, message.author.id)
 
-    def _voice_days(self) -> dict[int, dict[int, float]]:
-        """{day: {user id: seconds}} since the first day, as in the monthly statistics."""
+    def _private(self, channel: Any) -> bool:
+        """Inquiries must not show in anybody's activity. A thread has an id of its own."""
+        tickets = self.bot.tickets.all()
+        return channel.id in tickets or getattr(channel, "parent_id", None) in tickets
+
+    def _open_voice(self) -> OpenVoice:
+        """Voice of the days that are not finished, usually today: {(user, day): (seconds,
+        last moment)}. Days that have finished move to activity_voice on the way."""
         as_of = self.bot.service.as_of()
-        # A day is finished once the bot vouches for a moment after it.
-        current = max(day_of(as_of), self._voice_until)
-        low = day_start(self._voice_until)
-        fresh: dict[int, dict[int, float]] = {}
-        for seg in self.store.segments_overlapping(low, as_of):
-            if seg.state.afk or seg.state.excluded:
-                continue
-            start = max(seg.started_at, low)
-            end = as_of if seg.ended_at is None else min(seg.ended_at, as_of)
+        raw = self.store.get_setting(VOICE_KEY)
+        if raw is None:
+            first = self.conn.execute("SELECT MIN(started_at) FROM segments").fetchone()[0]
+            until = self.first_day if first is None else min(self.first_day, day_of(first))
+        else:
+            until = int(raw)
+        low = day_start(until)
+        found: OpenVoice = {}
+        # Two queries, because each can use an index; see segments_end in the store.
+        rows = self.conn.execute(
+            "SELECT user_id, started_at, ended_at FROM segments"
+            " WHERE ended_at > ? AND NOT afk AND NOT excluded"
+            " UNION ALL SELECT user_id, started_at, ? FROM segments"
+            " WHERE ended_at IS NULL AND NOT afk AND NOT excluded",
+            (low, as_of),
+        )
+        for uid, start, end in rows:
+            start, end = max(start, low), min(end, as_of)
             while start < end:
                 day = day_of(start)
                 stop = min(end, day_start(day + 1))
-                people = fresh.setdefault(day, {})
-                people[seg.user_id] = people.get(seg.user_id, 0.0) + stop - start
+                seconds, last = found.get((uid, day), (0.0, stop))
+                found[uid, day] = (seconds + stop - start, max(last, stop))
                 start = stop
-        self._voice.update({day: people for day, people in fresh.items() if day < current})
-        self._voice_until = current
-        return {**self._voice, **fresh}
+        # A day is finished once the bot vouches for a moment after it.
+        current = day_of(as_of)
+        if current <= until and raw is not None:
+            return found
+        with self.store.transaction():
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO activity_voice (user_id, day, seconds, last_at)"
+                " VALUES (?, ?, ?, ?)",
+                [(uid, day, *value) for (uid, day), value in found.items() if day < current],
+            )
+            self.store.set_setting(VOICE_KEY, str(max(current, until)))
+        return {key: value for key, value in found.items() if key[1] >= current}
 
-    def active_days(self) -> dict[int, set[int]]:
+    def active_days(self, voice: OpenVoice | None = None) -> dict[int, set[int]]:
+        voice = self._open_voice() if voice is None else voice
         active: dict[int, set[int]] = {}
-        for day, people in self._voice_days().items():
-            for uid, seconds in people.items():
-                if seconds >= ACTIVE_VOICE_SECONDS:
-                    active.setdefault(uid, set()).add(day)
         for uid, day in self.conn.execute(
-            "SELECT user_id, day FROM activity_messages WHERE day >= ?", (self.first_day,)
+            "SELECT user_id, day FROM activity_messages WHERE day >= ?"
+            " UNION SELECT user_id, day FROM activity_voice WHERE day >= ? AND seconds >= ?",
+            (self.first_day, self.first_day, ACTIVE_VOICE_SECONDS),
         ):
             active.setdefault(uid, set()).add(day)
+        for (uid, day), (seconds, _) in voice.items():
+            if day >= self.first_day and seconds >= ACTIVE_VOICE_SECONDS:
+                active.setdefault(uid, set()).add(day)
         return active
 
     def neutral_days(self) -> set[int]:
@@ -519,38 +557,48 @@ class Activity:
             self.active_days(), self.neutral_days(), self.carries(), self.first_day, last
         )
 
-    def _month_voice(self, guild: discord.Guild) -> dict[int, int]:
+    def _month_days(self) -> tuple[int, int]:
+        start, end = month_bounds(month_of(self.clock()))
+        return day_of(start), day_of(end)
+
+    def _month_voice(self, guild: discord.Guild, voice: OpenVoice) -> dict[int, int]:
         """Whole minutes, so that members who look equal share a rank."""
-        totals = self.bot.service.month_stats(month_of(self.clock())).totals
-        return {uid: sec // 60 for uid, sec in totals.items() if _member(guild, uid)}
+        low, high = self._month_days()
+        totals: dict[int, float] = dict(
+            self.conn.execute(
+                "SELECT user_id, SUM(seconds) FROM activity_voice WHERE day >= ? AND day < ?"
+                " GROUP BY user_id",
+                (low, high),
+            )
+        )
+        for (uid, day), (seconds, _) in voice.items():
+            if low <= day < high:
+                totals[uid] = totals.get(uid, 0.0) + seconds
+        return {uid: round(sec) // 60 for uid, sec in totals.items() if _member(guild, uid)}
 
     def _month_messages(self) -> dict[int, int]:
-        start, end = month_bounds(month_of(self.clock()))
         return dict(
             self.conn.execute(
                 "SELECT user_id, SUM(count) FROM activity_messages WHERE day >= ? AND day < ?"
                 " GROUP BY user_id",
-                (day_of(start), day_of(end)),
+                self._month_days(),
             )
         )
 
-    def last_seen(self, user_id: int) -> float | None:
-        as_of = self.bot.service.as_of()
-        voice = self.conn.execute(
-            "SELECT MAX(COALESCE(ended_at, ?)) FROM segments"
-            " WHERE user_id = ? AND NOT afk AND NOT excluded",
-            (as_of, user_id),
-        ).fetchone()[0]
-        chat = self.conn.execute(
-            "SELECT MAX(last_at) FROM activity_messages WHERE user_id = ?", (user_id,)
-        ).fetchone()[0]
-        return max((t for t in (voice, chat) if t is not None), default=None)
+    def last_seen(self, user_id: int, voice: OpenVoice) -> float | None:
+        times = [last for (uid, _), (_, last) in voice.items() if uid == user_id]
+        for table in ("activity_voice", "activity_messages"):
+            times += self.conn.execute(
+                f"SELECT MAX(last_at) FROM {table} WHERE user_id = ?", (user_id,)
+            ).fetchone()
+        return max((t for t in times if t is not None), default=None)
 
     # what members see ---------------------------------------------------
 
     def profile(self, member: discord.Member) -> Profile:
         today = day_of(self.clock())
-        active, neutral = self.active_days(), self.neutral_days()
+        open_voice = self._open_voice()
+        active, neutral = self.active_days(open_voice), self.neutral_days()
         carries = self.carries()
         streak = compute_streaks(active, neutral, carries, self.first_day, today).get(member.id, Streak())
         mine, carry = active.get(member.id, set()), carries.get(member.id)
@@ -564,7 +612,7 @@ class Activity:
                 return "🟩"
             return "➖" if day in neutral or day < counted_from else "⬜"
 
-        voice = self._month_voice(member.guild)
+        voice = self._month_voice(member.guild, open_voice)
         return Profile(
             name=member.display_name,
             avatar=member.display_avatar.url,
@@ -575,7 +623,7 @@ class Activity:
             voice_rank=next((rank for rank, uid, _ in ranked(voice) if uid == member.id), None),
             messages=self._month_messages().get(member.id, 0),
             marks="".join(mark(day) for day in range(today - GAUGE_DAYS + 1, today + 1)),
-            last_seen=self.last_seen(member.id),
+            last_seen=self.last_seen(member.id, open_voice),
         )
 
     def board(self, guild: discord.Guild, tab: str, last: int | None = None) -> Board:
@@ -583,7 +631,7 @@ class Activity:
         if tab == "streak":
             values = {uid: s.current for uid, s in self.streaks(last).items()}
         elif tab == "voice":
-            values = self._month_voice(guild)
+            values = self._month_voice(guild, self._open_voice())
             note = "이번 달 1일부터 지금까지예요."
         else:
             values = self._month_messages()
@@ -608,9 +656,10 @@ class Activity:
     async def show(self, interaction: discord.Interaction, member: discord.Member) -> None:
         if member.bot:
             raise ui.Refusal("봇의 활동은 세지 않아요.")
+        await interaction.response.defer(ephemeral=True, thinking=True)
         view = ProfileCard(self, self.profile(member), share=member.id == interaction.user.id)
         try:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 view=view, ephemeral=True, allowed_mentions=ui.NO_MENTIONS
             )
         finally:
@@ -620,15 +669,14 @@ class Activity:
         member, now = interaction.user, self.clock()
         if now - self._shared_at.get(member.id, 0.0) < SHARE_COOLDOWN_SECONDS:
             raise ui.Refusal("방금 자랑했어요. 1분 뒤에 다시 할 수 있어요.")
-        card = ProfileCard(self, self.profile(member), share=False)
         self._shared_at[member.id] = now
         try:
-            await interaction.response.send_message(view=card, allowed_mentions=ui.NO_MENTIONS)
+            await interaction.response.defer(thinking=True)
+            card = ProfileCard(self, self.profile(member), share=False)
+            await ui.post(interaction.followup, card)
         except BaseException:
             self._shared_at.pop(member.id, None)
             raise
-        finally:
-            card.stop()
 
     # background ---------------------------------------------------------
 
@@ -737,14 +785,25 @@ class Activity:
             "UPDATE activity_quiet SET problem = ? WHERE user_id = ?", (problem, user_id)
         )
 
-    def _last_active_days(self, guild: discord.Guild) -> dict[int, int]:
+    def _last_active_days(self, guild: discord.Guild, voice: OpenVoice) -> dict[int, int]:
         """The day each member's inactivity is counted from."""
-        active, carries = self.active_days(), self.carries()
+        latest: dict[int, int] = dict(
+            self.conn.execute(
+                "SELECT user_id, MAX(day) FROM (SELECT user_id, day FROM activity_messages"
+                " UNION ALL SELECT user_id, day FROM activity_voice WHERE seconds >= ?)"
+                " GROUP BY user_id",
+                (ACTIVE_VOICE_SECONDS,),
+            )
+        )
+        for (uid, day), (seconds, _) in voice.items():
+            if seconds >= ACTIVE_VOICE_SECONDS:
+                latest[uid] = max(latest.get(uid, day), day)
+        carries = self.carries()
         out: dict[int, int] = {}
         for member in guild.members:
             if member.bot:
                 continue
-            days = [self.first_day, *active.get(member.id, ())]
+            days = [self.first_day, latest.get(member.id, 0)]
             if member.joined_at is not None:
                 days.append(day_of(member.joined_at.timestamp()))
             if member.id in carries and carries[member.id].days:
@@ -758,10 +817,11 @@ class Activity:
             row, member = self._quiet_row(user_id), guild.get_member(user_id)
             # Rows of members who left are cleaned up in _restore_active, which knows that
             # the member list is complete.
-            if row is None or member is None:
+            if row is None or member is None or guild.unavailable:
                 return
             role = guild.get_role(row.role_id) if row.role_id else None
-            if role is not None and role in member.roles:
+            # Not member.roles: Discord may not have told us yet about the role we just gave.
+            if role is not None:
                 problem = cannot_change(guild, role)
                 if problem is None:
                     try:
@@ -776,13 +836,20 @@ class Activity:
                     return
             self._forget(user_id)
 
-    async def _restore_active(self, guild: discord.Guild, retry: bool = False) -> None:
-        """Voice activity has no event of its own, so look for it here. Failed removals
-        wait for the daily run (`retry`)."""
+    async def _restore_active(self, guild: discord.Guild) -> None:
+        """Voice activity has no event of its own, so look for it here. Failed removals are
+        tried again once a day, also while the inactivity rule is off."""
+        today = day_of(self.clock())
+        retry = (
+            datetime.fromtimestamp(self.clock(), KST).hour >= DAILY_HOUR
+            and self.store.get_setting(REMOVAL_KEY) != str(today)
+        )
+        if retry:
+            self.store.set_setting(REMOVAL_KEY, str(today))
         rows = self._quiet_rows()
         if not rows:
             return
-        last = self._last_active_days(guild)
+        last = self._last_active_days(guild, self._open_voice())
         for row in rows:
             if row.user_id not in last:
                 self._forget(row.user_id)  # left the server
@@ -801,19 +868,25 @@ class Activity:
             else:
                 problem = cannot_change(guild, role)
             if problem is None:
+                # Recorded first: after a crash in between, the role is still taken back.
+                self.conn.execute(
+                    "UPDATE activity_quiet SET role_id = ?, problem = NULL WHERE user_id = ?",
+                    (role_id, user_id),
+                )
                 try:
                     await member.add_roles(role, reason=REASON)
                 except discord.HTTPException as exc:
                     log.warning("could not give role %s to %s: %s", role_id, user_id, exc)
                     problem = "디스코드가 거절했어요. 봇 역할의 순서와 권한을 확인해 주세요."
             if problem is not None:
-                self._set_problem(user_id, problem)
-                return
-            self.conn.execute(
-                "UPDATE activity_quiet SET role_id = ?, problem = NULL, problem_told = NULL"
-                " WHERE user_id = ?",
-                (role_id, user_id),
-            )
+                self.conn.execute(
+                    "UPDATE activity_quiet SET role_id = NULL, problem = ? WHERE user_id = ?",
+                    (problem, user_id),
+                )
+            else:  # a later failure to take it back is news again
+                self.conn.execute(
+                    "UPDATE activity_quiet SET problem_told = NULL WHERE user_id = ?", (user_id,)
+                )
 
     async def _quiet_run(self, guild: discord.Guild) -> None:
         rule, today = self.quiet_rule(), day_of(self.clock())
@@ -822,8 +895,7 @@ class Activity:
         if self.store.get_setting(QUIET_RUN_KEY) != str(today):
             # Claimed first, so that a role that cannot be given is tried once a day.
             self.store.set_setting(QUIET_RUN_KEY, str(today))
-            await self._restore_active(guild, retry=True)
-            last = self._last_active_days(guild)
+            last = self._last_active_days(guild, self._open_voice())
             for uid, days in self._quiet_days(last).items():
                 if days >= rule.warn_days:
                     self.conn.execute(
@@ -852,14 +924,24 @@ class Activity:
     async def _post_quiet(
         self, guild: discord.Guild, channel: discord.abc.Messageable, today: int
     ) -> None:
-        days = self._quiet_days(self._last_active_days(guild))
+        rows = [
+            row
+            for row in self._quiet_rows()
+            if row.warned_told is None
+            or (row.role_id and row.role_told is None)
+            or (row.problem and row.problem_told is None)
+        ]
+        if not rows:
+            return
+        voice = self._open_voice()
+        days = self._quiet_days(self._last_active_days(guild, voice))
         warned, given, not_given, not_removed = [], [], [], []
         told: list[int] = []
-        for row in self._quiet_rows():
+        for row in rows:
             if row.user_id not in days:
                 continue
             name = ui.who(guild, row.user_id)
-            line = QuietLine(name, days[row.user_id], self.last_seen(row.user_id))
+            line = QuietLine(name, days[row.user_id], self.last_seen(row.user_id, voice))
             new_problem = row.problem is not None and row.problem_told is None
             if row.role_id and row.role_told is None and row.problem is None:
                 given.append(line)
@@ -939,11 +1021,9 @@ def build_commands(activity: Activity) -> list[app_commands.Command | app_comman
     @app_commands.command(name="활동순위", description="연속 기록, 통화, 채팅 순위 보기")
     @app_commands.guild_only()
     async def rank_command(interaction: discord.Interaction) -> None:
-        view = RankCard(activity, "streak", activity.board(interaction.guild, "streak"))
-        try:
-            await interaction.response.send_message(view=view, allowed_mentions=ui.NO_MENTIONS)
-        finally:
-            view.stop()
+        await interaction.response.defer(thinking=True)
+        card = RankCard(activity, "streak", activity.board(interaction.guild, "streak"))
+        await ui.post(interaction.followup, card)
 
     group = app_commands.Group(
         name="활동설정",

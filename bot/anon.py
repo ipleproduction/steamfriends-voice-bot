@@ -167,11 +167,14 @@ class Anon:
     def views(self) -> list[discord.ui.LayoutView]:
         return [PanelCard(self), PostCard(self)]
 
-    def nickname(self, user_id: int) -> str:
+    def _drop_old_key(self) -> None:
+        """Without the old key nobody can work out who had which nickname yesterday."""
         today = datetime.fromtimestamp(time.time(), KST).date()
         if today != self._day:
-            # Without the old key nobody can work out who had which nickname yesterday.
             self._day, self._key = today, secrets.token_bytes(32)
+
+    def nickname(self, user_id: int) -> str:
+        self._drop_old_key()
         digest = hmac.new(self._key, str(user_id).encode(), hashlib.sha256).digest()
         number = int.from_bytes(digest[:8])
         animal = list(ANIMALS)[number % len(ANIMALS)]
@@ -231,7 +234,7 @@ class Anon:
         await ui.reply(interaction, f"**{nickname}** 이름으로 올렸어요.")
 
     async def tick(self, guild: discord.Guild) -> None:
-        """Nothing to do: posts carry everything their buttons need."""
+        self._drop_old_key()
 
     # commands -----------------------------------------------------------
 

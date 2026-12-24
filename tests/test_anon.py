@@ -171,6 +171,19 @@ def test_nicknames(env, store, monkeypatch):
     assert len(Anon(types.SimpleNamespace(store=store))._key) == 0
 
 
+async def test_key_is_dropped_after_midnight_without_a_new_post(env, monkeypatch):
+    anon, _, _ = env
+    now = [kst(2026, 12, 24, 23, 59)]
+    monkeypatch.setattr(module.time, "time", lambda: now[0])
+    anon.nickname(USER)
+    key = anon._key
+    await anon.tick(None)
+    assert anon._key == key
+    now[0] = kst(2026, 12, 25, 0, 1)
+    await anon.tick(None)
+    assert anon._key != key
+
+
 async def test_install(env, store):
     anon, _, other = env
     await anon.install(AnonPress(other), other)

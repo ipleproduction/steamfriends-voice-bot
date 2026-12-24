@@ -169,8 +169,8 @@ def env(store):
     )
 
 
-def wish(env, user_id=1, appid=GAME, percent=0):
-    env.steam.toggle_wish(user_id, appid, env.api.titles[appid], percent)
+def wish(env, user_id=1, appid=GAME, price=None):
+    env.steam.toggle_wish(user_id, appid, env.api.titles[appid], price)
 
 
 def sale(percent):
@@ -308,8 +308,8 @@ async def test_two_people_wish_at_once(env):
 
 async def test_wish_limit(env):
     for appid in range(1, MAX_WISHES + 1):
-        env.steam.toggle_wish(1, appid, "x", 0)
-    assert "까지" in env.steam.toggle_wish(1, 999, "x", 0)
+        env.steam.toggle_wish(1, appid, "x", None)
+    assert "까지" in env.steam.toggle_wish(1, 999, "x", None)
     assert len(env.steam.wishes(1)) == MAX_WISHES
 
 
@@ -395,9 +395,21 @@ async def test_a_long_sale_is_one_sale_and_a_later_one_is_new(env):
 async def test_no_alert_for_the_discount_seen_when_wishing(env):
     env.api.now[GAME] = sale(50)
     wish(env, 1)
-    wish(env, 2, percent=50)
+    wish(env, 2, price=sale(50))
     await env.steam.check_sales(env.guild)
     assert [pinged for _, pinged in env.channel.sent] == [[1]]
+
+
+async def test_wishing_from_an_old_card_names_the_discount_it_counts_as_seen(env):
+    env.steam._remember(900, Game(GAME, "Valheim", price=sale(0)))
+    env.api.now[GAME] = sale(50)  # started after the card was posted
+    await env.steam.press_wish(press := Interaction(1, 900))
+    assert "50% 할인" in press.private[0] and "16,000원" in press.private[0]
+    await env.steam.check_sales(env.guild)
+    assert env.channel.sent == []
+    env.api.now[GAME] = sale(60)
+    await env.steam.check_sales(env.guild)
+    assert len(env.channel.sent) == 1
 
 
 async def test_failed_alert_is_tried_again(env):

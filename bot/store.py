@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS segments (
 );
 CREATE INDEX IF NOT EXISTS segments_open ON segments(user_id) WHERE ended_at IS NULL;
 CREATE INDEX IF NOT EXISTS segments_start ON segments(started_at);
+CREATE INDEX IF NOT EXISTS segments_end ON segments(ended_at);
 CREATE TABLE IF NOT EXISTS names (
     user_id INTEGER PRIMARY KEY,
     display_name TEXT NOT NULL,
