@@ -98,6 +98,24 @@ async def test_rules_reaction_adds_and_removes_the_role(env):
     assert member.roles == []
 
 
+async def test_leaving_takes_back_the_rules_reaction(env, store):
+    entrance, guild = env
+    removed = []
+
+    async def remove_reaction(emoji, user):
+        removed.append((emoji, user.id))
+        if user.id == 2:
+            raise discord.NotFound(NS(status=404, reason="x"), "x")
+
+    guild.add(50).get_partial_message = {77: NS(remove_reaction=remove_reaction)}.get
+    await entrance.on_leave(guild, Person(guild, 1))
+    assert removed == []  # rules not set up
+    store.set_setting(e.RULES_CHANNEL_KEY, "50")
+    for person in (Person(guild, 1), Person(guild, 2), Person(guild, 3, bot=True)):
+        await entrance.on_leave(guild, person)
+    assert removed == [("👌", 1), ("👌", 2)]
+
+
 async def test_role_failure_is_not_fatal(env):
     entrance, guild = env
     member = Person(guild, 1)

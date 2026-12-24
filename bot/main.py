@@ -366,6 +366,9 @@ class VoiceBot(discord.Client):
     async def on_raw_member_remove(self, payload: discord.RawMemberRemoveEvent) -> None:
         if payload.guild_id == self.cfg.guild_id and not self._closing:
             self.server_log.on_leave(payload.user)
+            guild = self._guild()
+            if guild is not None:
+                await self.entrance.on_leave(guild, payload.user)
 
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
         guild = self._guild()

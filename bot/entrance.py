@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 log = logging.getLogger("voicebot.entrance")
 
 JOIN_ROLE_KEY = "join_role_id"
+RULES_CHANNEL_KEY = "rules_channel_id"
 RULES_MESSAGE_KEY = "rules_message_id"
 RULES_EMOJI_KEY = "rules_emoji"
 RULES_ROLE_KEY = "rules_role_id"
@@ -51,6 +52,20 @@ class Entrance:
         role = self._role(member.guild, JOIN_ROLE_KEY)
         if role is not None and not visitor:
             await self._change(member, role, add=True, reason="입장")
+
+    async def on_leave(self, guild: discord.Guild, user: discord.abc.User) -> None:
+        """Take back the leaver's rules reaction. Discord keeps it, and a member who came
+        back would find it already pressed and never get the role."""
+        channel = guild.get_channel(int(self.store.get_setting(RULES_CHANNEL_KEY) or 0))
+        if channel is None or user.bot:
+            return
+        message = channel.get_partial_message(int(self.store.get_setting(RULES_MESSAGE_KEY)))
+        try:
+            await message.remove_reaction(self.store.get_setting(RULES_EMOJI_KEY), user)
+        except discord.NotFound:
+            pass  # they had not reacted
+        except discord.DiscordException:
+            log.exception("could not remove the rules reaction of %s", user.id)
 
     async def on_reaction(
         self, guild: discord.Guild, payload: discord.RawReactionActionEvent, add: bool
@@ -110,6 +125,7 @@ def build_entrance_group(entrance: Entrance) -> app_commands.Group:
             except discord.DiscordException as exc:
                 problem = f"그 글에 반응을 달지 못했어요: {exc}"
         if problem is None:
+            entrance.store.set_setting(RULES_CHANNEL_KEY, str(channel.id))
             entrance.store.set_setting(RULES_MESSAGE_KEY, str(message.id))
             entrance.store.set_setting(RULES_EMOJI_KEY, emoji.strip())
             entrance.store.set_setting(RULES_ROLE_KEY, str(role.id))
