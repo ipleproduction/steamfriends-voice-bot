@@ -6,6 +6,7 @@ Unlike guest rooms, they count towards the voice statistics.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -59,6 +60,10 @@ class CallRooms(TempRooms):
     def room_name(self, display_name: str) -> str:
         return room_name(display_name)
 
+    def __init__(self, bot: VoiceBot) -> None:
+        super().__init__(bot)
+        self._limits: dict[int, int] = {}  # set by the host, to undo a late tightening
+
     async def welcome(self, member: discord.Member, room: discord.VoiceChannel) -> None:
         try:
             await ui.post(
@@ -109,24 +114,33 @@ class CallRooms(TempRooms):
 
     async def set_limit(self, room: discord.VoiceChannel, limit: int, *, locked: bool = False) -> None:
         await self.edit(room, user_limit=limit)
+        self._limits[room.id] = limit
         self._set_locked(room.id, locked)
 
     async def on_voice(
         self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState
     ) -> None:
         left, entered = before.channel, after.channel  # `after` changes while waiting
-        await super().on_voice(member, before, after)
         if left is not None and left != entered:
-            await self.keep_locked(left)
+            # At once: the free seat must not wait for the other work.
+            await asyncio.gather(super().on_voice(member, before, after), self.keep_locked(left))
+        else:
+            await super().on_voice(member, before, after)
 
     async def keep_locked(self, room: discord.VoiceChannel) -> None:
         """A locked room is a full one, so take away the seat of whoever left."""
         people = len(room.voice_states)
         if room.id not in self.rooms() or not self.locked(room.id) or not 0 < people < room.user_limit:
             return
+
+        async def late(_: object) -> None:
+            if room.id in self.rooms() and not self.locked(room.id):  # unlocked meanwhile
+                await room.edit(reason=self.reason, user_limit=self._limits.get(room.id, 0))
+
         try:
-            await self.edit(room, user_limit=people)
-        except (discord.HTTPException, ui.Refusal):
+            request = room.edit(reason=self.reason, user_limit=people)
+            await ui.within(RENAME_TIMEOUT_SECONDS, request, late=late)
+        except (discord.HTTPException, TimeoutError):
             log.warning("could not tighten locked room %s", room.id, exc_info=True)
 
     async def sweep(self, guild: discord.Guild) -> None:

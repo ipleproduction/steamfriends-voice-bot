@@ -715,11 +715,18 @@ class Parties:
                 return
             if starting and not drawn:
                 due = starting = False  # not sure about the card: the next tick tries again
-            if due:
-                # Stored first: a restart may lose this ping but never repeats it.
-                self._update(party.id, start_pinged=1)
-            seated = self.people(party.id)[: party.size]
         await self._ping_promoted(party, promoted)
+        if not due:
+            return
+        async with self._lock:
+            # Read again: the party may have been closed or left during that ping.
+            found = self._select("id = ? AND status = 'open' AND NOT start_pinged", party_id)
+            if not found:
+                return
+            party = found[0]
+            # Stored first: a restart may lose this ping but never repeats it.
+            self._update(party.id, start_pinged=1)
+            seated = self.people(party.id)[: party.size]
         if starting:
             await self._ping(party, seated, "시작할 시간이에요!")
 

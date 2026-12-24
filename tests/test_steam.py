@@ -88,6 +88,8 @@ class Api:
         self.hits, self.gifts, self.down, self.asked = [], [], False, []
         self.now = {GAME: Price(32000, 32000, 0), OTHER: Price(11000, 11000, 0)}
         self.titles = {GAME: "Valheim", OTHER: "Lethal Company"}
+        self.cached = {}  # outdated prices, given to whoever does not ask for fresh ones
+        self.price_requests = 0
 
     async def search(self, term):
         self.asked.append(term)
@@ -98,15 +100,17 @@ class Api:
         await asyncio.sleep(0)
         if self.down or appid not in self.titles:
             return None
-        return Game(appid, self.titles[appid], "https://a.example/header.jpg", price=self.now.get(appid))
+        return Game(appid, self.titles[appid], "https://a.example/header.jpg", price=self.cached.get(appid, self.now.get(appid)))
 
     async def overview(self, appid):
         game = await self.game(appid)
         return Overview(game, Extras("매우 긍정적", 93, 10), 5) if game else None
 
-    async def prices(self, appids):
+    async def prices(self, appids, *, fresh=False):
+        self.price_requests += 1
         await asyncio.sleep(0)
-        return None if self.down else {a: self.now[a] for a in appids if a in self.now}
+        known = self.now if fresh else self.now | self.cached
+        return None if self.down else {a: known[a] for a in appids if a in known}
 
     async def giveaways(self):
         return None if self.down else self.gifts
@@ -410,6 +414,32 @@ async def test_wishing_from_an_old_card_names_the_discount_it_counts_as_seen(env
     env.api.now[GAME] = sale(60)
     await env.steam.check_sales(env.guild)
     assert len(env.channel.sent) == 1
+
+
+async def test_wishing_ignores_an_outdated_cached_discount(env):
+    env.steam._remember(900, Game(GAME, "Valheim"))
+    env.api.cached[GAME] = sale(50)  # that sale is over
+    await env.steam.press_wish(press := Interaction(1, 900))
+    assert "할인 중" not in press.private[0]
+    await env.steam.check_sales(env.guild)
+    assert env.channel.sent == []
+    env.api.now[GAME] = sale(30)
+    await env.steam.check_sales(env.guild)
+    assert len(env.channel.sent) == 1 and "30% 할인" in text_of(env.channel.sent[0][0])
+
+
+async def test_taking_a_wish_back_asks_for_no_price(env):
+    env.steam._remember(900, Game(GAME, "Valheim"))
+    wish(env)
+    await env.steam.press_wish(press := Interaction(1, 900))
+    assert "풀었어요" in press.private[0] and env.api.price_requests == 0
+
+
+async def test_wishing_while_steam_is_down_still_works(env):
+    env.steam._remember(900, Game(GAME, "Valheim"))
+    env.api.down = True
+    await env.steam.press_wish(press := Interaction(1, 900))
+    assert "찜했어요" in press.private[0] and env.steam.wishes(1)
 
 
 async def test_failed_alert_is_tried_again(env):

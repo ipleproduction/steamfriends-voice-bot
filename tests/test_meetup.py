@@ -733,6 +733,57 @@ async def test_reminder_that_may_have_been_posted_is_not_repeated(env):
     assert env.world.pings() == []
 
 
+async def test_list_finds_archived_threads_without_waiting_long(env, monkeypatch):
+    first, second, third = [await env.event() for _ in range(3)]
+    for event, channel_id in ((first, 71), (second, 72), (third, 73)):
+        env.store.conn.execute(
+            "UPDATE meetup_events SET channel_id = ?, title = ? WHERE id = ?",
+            (channel_id, f"모임{channel_id}", event.id),
+        )
+    release = asyncio.Event()
+
+    async def fetch_channel(channel_id):
+        if channel_id == 72:
+            raise error(discord.Forbidden, 403)
+        if channel_id == 73:
+            await release.wait()
+        return Channel(env.world, channel_id)
+
+    env.meetups.bot.fetch_channel = fetch_channel
+    monkeypatch.setattr(meetup, "LIST_WAIT_SECONDS", 0.05)
+    interaction = Interaction(2, env.channel)
+    await command(env, "일정", "목록").callback(interaction)
+    release.set()
+    listed = text(interaction.said[0])
+    assert "모임71" in listed and "모임72" not in listed and "모임73" not in listed
+
+
+@pytest.mark.parametrize(
+    "meanwhile, told",
+    [
+        ("DELETE FROM meetup_answers WHERE user_id = 2", [[1]]),
+        ("DELETE FROM meetup_answers", []),
+        ("UPDATE meetup_events SET state = 'cancelled'", []),
+        ("UPDATE meetup_events SET starts_at = starts_at + 86400, hour_done = 0", []),
+    ],
+)
+async def test_fallback_ping_uses_the_newest_state(env, monkeypatch, meanwhile, told):
+    event = await env.event()
+    await env.press(2, event.id, "meetup:yes")
+    send = Partial.send
+
+    async def refused_by_the_thread(channel, content=None, **kw):
+        if channel.id == event.thread_id:
+            env.store.conn.execute(meanwhile)
+            raise error(discord.Forbidden, 403)
+        return await send(channel, content, **kw)
+
+    monkeypatch.setattr(Partial, "send", refused_by_the_thread)
+    await env.tick(START - HOUR)
+    assert [m.allowed["users"] for m in env.world.pings()] == told
+    assert all("<@2>" not in m.content for m in env.world.pings())
+
+
 # commands and looks ---------------------------------------------------------
 
 

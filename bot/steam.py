@@ -362,9 +362,10 @@ class Steam:
     async def press_wish(self, interaction: discord.Interaction) -> None:
         appid, title = self._game_of(interaction)
         await interaction.response.defer(ephemeral=True)
-        game = await self.api.game(appid)
-        price = game.price if game is not None else None
-        await ui.reply(interaction, self.toggle_wish(interaction.user.id, appid, title, price))
+        user_id, price = interaction.user.id, None
+        if appid not in dict(self.wishes(user_id)):  # taking a wish back needs no price
+            price = (await self.api.prices([appid], fresh=True) or {}).get(appid)
+        await ui.reply(interaction, self.toggle_wish(user_id, appid, title, price))
 
     async def press_party(self, interaction: discord.Interaction) -> None:
         _, title = self._game_of(interaction)
@@ -470,7 +471,7 @@ class Steam:
                 if guild.get_member(uid) is None:
                     db.execute("DELETE FROM steam_wishes WHERE user_id = ?", (uid,))
         appids = [row[0] for row in db.execute("SELECT DISTINCT appid FROM steam_wishes")]
-        prices = await self.api.prices(appids)
+        prices = await self.api.prices(appids, fresh=True)
         if prices is None:
             return False
         waiting = [

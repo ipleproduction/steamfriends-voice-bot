@@ -192,6 +192,29 @@ async def test_leaving_a_locked_room_does_not_free_a_seat(env):
     assert room.user_limit == 0
 
 
+async def test_a_late_tightening_does_not_undo_an_unlock(env, monkeypatch):
+    rooms, guild, _ = env
+    _, room = await open_room(env)
+    friend = Member(guild, 2)
+    friend.place(room)
+    await RoomPanel(rooms).lock(Interaction(1, room))
+    friend.place(None)
+    plain_edit, go = room.edit, asyncio.Event()
+
+    async def slow_edit(**changes):
+        if changes.get("user_limit") == 1:
+            await go.wait()
+        return await plain_edit(**changes)
+
+    room.edit = slow_edit
+    monkeypatch.setattr("bot.callroom.RENAME_TIMEOUT_SECONDS", 0.01)
+    await rooms.keep_locked(room)
+    await RoomPanel(rooms).lock(Interaction(1, room))
+    go.set()
+    await asyncio.sleep(0.01)
+    assert room.user_limit == 0
+
+
 async def test_removing_needs_the_role_permission(env):
     rooms, guild, _ = env
     _, room = await open_room(env)

@@ -203,6 +203,15 @@ async def test_prices_are_asked_in_groups():
     assert await api.prices([]) == {}
 
 
+async def test_fresh_prices_replace_the_kept_ones():
+    api = Api(PRICES)
+    await api.prices([892970])
+    api.answer = {"892970": {"success": True, "data": []}}
+    assert await api.prices([892970]) == {892970: Price(32000, 25600, 20)} | {1966720: Price(11000, 11000, 0)}
+    assert await api.prices([892970], fresh=True) == {} == await api.prices([892970])
+    assert len(api.calls) == 2
+
+
 async def test_the_cache_stays_small(monkeypatch):
     monkeypatch.setattr(steamapi, "MAX_CACHED", 3)
     api = Api(SEARCH)

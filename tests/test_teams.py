@@ -19,6 +19,10 @@ ROOM = 900
 
 class Room:
     id, mention = ROOM, f"<#{ROOM}>"
+    guild, hidden_from = None, ()
+
+    def permissions_for(self, reader):
+        return discord.Permissions(view_channel=reader.id not in self.hidden_from)
 
     def __init__(self, *people, bots=()):
         self.set(people, bots)
@@ -28,11 +32,18 @@ class Room:
         self.voice_states = {m.id: object() for m in self.members}
 
 
+class TextChannel(Channel):
+    hidden_from = ()
+    permissions_for = Room.permissions_for
+
+
 class Guild:
-    unavailable = False
+    unavailable, chunked = False, True
+    default_role = types.SimpleNamespace(id=5)
 
     def __init__(self, room):
-        self.channels = {ROOM: room}
+        self.channels, room.guild = {ROOM: room}, self
+        self.members = [types.SimpleNamespace(id=i, bot=i > 90) for i in (1, 2, 3, 50, 99)]
 
     def get_channel(self, id):
         return self.channels.get(id)
@@ -72,7 +83,7 @@ class Interaction:
 def env(store, monkeypatch):
     clock = Clock(kst(2026, 12, 24, 20))
     monkeypatch.setattr(module.time, "time", clock)
-    channel, room = Channel(10), Room(1, 2, 3, 4, 5, bots=(99,))
+    channel, room = TextChannel(10), Room(1, 2, 3, 4, 5, bots=(99,))
     return Teams(Bot(store, channel)), channel, Guild(room), room, clock
 
 
@@ -132,6 +143,25 @@ async def test_refusals(env):
     with pytest.raises(ui.Refusal, match="지금은 1명"):
         await teams.start(Interaction(1, guild, channel, room), 2)
     assert not channel.cards
+
+
+async def test_a_hidden_room_is_not_shown_to_outsiders(env, store):
+    teams, channel, guild, room, _ = env
+    message_id = await start(env)
+    before = stored(store)
+    room.hidden_from = (50,)
+    with pytest.raises(ui.Refusal, match="통화방 채팅에서"):
+        await start(env)
+    assert "통화방 채팅에서" in (await again(env, message_id))[0] and stored(store) == before
+    channel.hidden_from = (50,)  # the same audience as the room
+    await start(env)
+    room.hidden_from = (99,)  # bots do not count
+    await start(env)
+    room.hidden_from, guild.chunked = (guild.default_role.id,), False
+    with pytest.raises(ui.Refusal):
+        await start(env)
+    room.hidden_from, channel.id = (50,), ROOM  # the room's own chat
+    await start(env)
 
 
 async def test_reshuffle_uses_the_room_as_it_is_now(env, store):

@@ -41,6 +41,8 @@ MAX_SLOTS = 8
 NAMES_LENGTH = 1800  # characters of names per card, to stay below the text limit
 PINGS_PER_MESSAGE = 70
 LIST_SHOWN = 10
+LIST_CHANNELS = 20  # channels looked at for one list
+LIST_WAIT_SECONDS = 5
 REDRAW_RETRY_SECONDS = 600  # after Discord refused an edit
 
 SCHEMA = """
@@ -770,27 +772,34 @@ class Meetups:
 
         Only those the news still concerns: waiting for Discord gave them time to withdraw.
         False when Discord refused every message, so that nobody heard."""
-        results = []
-        for start in range(0, len(user_ids), PINGS_PER_MESSAGE):
-            event = self.event(event_id)
-            if event is None or event.state != state:
-                break
-            concerned = event.who("yes", "wait") if state == "cancelled" else event.who("yes")
-            chunk = [u for u in user_ids[start : start + PINGS_PER_MESSAGE] if u in concerned]
-            if chunk:
-                results.append(await self._send_notice(event, text, chunk))
+        event = self.event(event_id)
+        if event is None:
+            return True
+        results = [
+            await self._send_notice(event, text, user_ids[start : start + PINGS_PER_MESSAGE], state)
+            for start in range(0, len(user_ids), PINGS_PER_MESSAGE)
+        ]
         return not results or any(results)
 
-    async def _send_notice(self, event: Event, text: str, user_ids: list[int]) -> bool:
-        """False when it certainly was not posted."""
-        mentions = discord.AllowedMentions(
-            everyone=False, roles=False, users=[discord.Object(id=user_id) for user_id in user_ids]
-        )
-        content = notice(text, event, self.url(event), user_ids)
-        for channel_id in filter(None, (event.thread_id, event.channel_id)):
+    async def _send_notice(self, expected: Event, text: str, user_ids: list[int], state: str) -> bool:
+        """False when it certainly was not posted although somebody should have heard."""
+        for channel_id in filter(None, (expected.thread_id, expected.channel_id)):
+            # Read again for each attempt: a refused one took time as well.
+            event = self.event(expected.id)
+            if event is None or event.state != state or event.starts_at != expected.starts_at:
+                return True
+            concerned = event.who("yes", "wait") if state == "cancelled" else event.who("yes")
+            recipients = [user_id for user_id in user_ids if user_id in concerned]
+            if not recipients:
+                return True
+            mentions = discord.AllowedMentions(
+                everyone=False, roles=False, users=[discord.Object(id=user_id) for user_id in recipients]
+            )
             try:
                 channel = self.bot.get_partial_messageable(channel_id)
-                await channel.send(content, allowed_mentions=mentions)
+                await channel.send(
+                    notice(text, event, self.url(event), recipients), allowed_mentions=mentions
+                )
                 return True
             except Exception as exc:
                 log.warning("could not ping for meetup %s in %s: %s", event.id, channel_id, exc)
@@ -1179,6 +1188,25 @@ async def _may_see(
     return True
 
 
+async def _visible_channels(bot: VoiceBot, channel_ids: list[int], member: discord.Member) -> set[int]:
+    """The channels this member can see. Anything not confirmed in time counts as hidden."""
+
+    async def check(channel_id: int) -> bool:
+        # Archived threads are not cached.
+        channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
+        return await _may_see(channel, member)
+
+    async def confirmed(channel_id: int) -> bool:
+        try:
+            return await ui.within(LIST_WAIT_SECONDS, check(channel_id))
+        except Exception as exc:
+            log.warning("could not check channel %s for the list: %r", channel_id, exc)
+            return False
+
+    seen = await asyncio.gather(*map(confirmed, channel_ids))
+    return {channel_id for channel_id, visible in zip(channel_ids, seen) if visible}
+
+
 def _member_group(meetups: Meetups) -> app_commands.Group:
     group = app_commands.Group(name="일정", description="모임 일정 잡기", guild_only=True)
 
@@ -1201,11 +1229,8 @@ def _member_group(meetups: Meetups) -> app_commands.Group:
         await interaction.response.defer(ephemeral=True)
         upcoming = meetups.upcoming()
         # Not the titles of meetups in channels this member cannot see.
-        visible = {
-            channel_id
-            for channel_id in {e.channel_id for e in upcoming}
-            if await _may_see(meetups.bot.get_channel(channel_id), interaction.user)
-        }
+        channel_ids = list(dict.fromkeys(e.channel_id for e in upcoming))[:LIST_CHANNELS]
+        visible = await _visible_channels(meetups.bot, channel_ids, interaction.user)
         events = [e for e in upcoming if e.channel_id in visible]
         await interaction.followup.send(
             view=list_card(events, meetups.url), ephemeral=True, allowed_mentions=ui.NO_MENTIONS

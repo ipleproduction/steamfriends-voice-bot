@@ -300,6 +300,10 @@ async def start(env, user=None):
         ("``a ` b`` 끝", "끝"),
         ("||비밀 `|| 코드` 끝", "끝"),
         ("```a||b``` 가운데 ```c||d``` 끝", "끝"),
+        ("`||` ||123456||", ""),
+        ("\\\\|| 가 ||123456|| 끝", "끝"),
+        ("||` || `123456` 끝", "끝"),
+        ("\\` `123456` 끝", "끝"),
         ("> 인용\n# 제목\n- 목록", "인용 제목 목록"),
         ("@everyone 모여요", "모두 모여요"),
         ("<t:1700000000:R> 시작", "시작"),
@@ -331,7 +335,7 @@ async def test_mentions_and_attachments(env):
     env.tts.on_message(message(env.member, env.room, text, attachments=[photo, photo, clip]))
     env.tts.on_message(message(env.member, env.room, "", attachments=[types.SimpleNamespace(content_type=None)]))
     env.tts._reading = None
-    assert [line.text for line in said] == ["지민 친구 운영진 방2, 사진, 영상", "사진"]
+    assert [line.text for line in said] == ["지민 친구 운영진 채널, 사진, 영상", "사진"]
 
 
 # starting and stopping --------------------------------------------------
@@ -651,6 +655,136 @@ async def test_stuck_player_is_cleaned_up(env, monkeypatch, why):
     await until(lambda: Source.made[0].cleaned)
 
 
+async def test_silence_while_discord_is_unreachable(env):
+    source = Room(env.guild, 3)
+    env.store.set_setting(CHANNEL_KEY, "3")
+    stranger = Member(env.guild, 11)
+    source.hidden_from = {11}
+    await start(env)
+    voice = env.guild.voice_client
+    voice.hold = True
+    for text in ("하나", "둘"):
+        env.tts.on_message(message(env.member, source, text))
+    await until(lambda: voice.playing)
+    env.tts.on_disconnect()
+    env.tts.on_disconnect()
+    assert voice.playing is None and not env.tts._reading.queue
+    stranger.place(env.room)
+    env.tts.on_message(message(env.member, source, "셋"))
+    env.room.voice_states.pop(env.member.id), env.room.voice_states.pop(11)
+    await asyncio.sleep(0.05)
+    await env.tts.tick(env.guild)
+    assert env.tts._reading is not None and voice.connected  # stale lists end nothing
+    env.member.place(env.room)
+    env.guild.unavailable = True
+    await env.tts.on_reconnect(env.guild)
+    assert not env.tts._reading.open
+    env.guild.unavailable = False
+    voice.hold = False
+    await asyncio.gather(env.tts.on_reconnect(env.guild), env.tts.on_reconnect(env.guild))
+    env.tts.on_message(message(env.member, env.room, "다시"))
+    await until(lambda: len(voice.played) == 2)
+    assert voice.played[1].endswith("다시") and env.guild.voice_client is voice
+    assert len(env.room.sent) == 1 and "셋" not in str(env.tts.engine.asked)
+
+
+async def test_everyone_left_while_discord_was_unreachable(env):
+    await start(env)
+    env.tts.on_disconnect()
+    env.member.place(None)
+    await env.tts.on_reconnect(env.guild)
+    assert env.tts._reading is None and env.guild.voice_client is None
+
+
+async def test_lost_again_while_reconnecting(env):
+    await start(env)
+    env.tts.on_disconnect()
+    async with env.tts._lock:
+        reconnecting = asyncio.create_task(env.tts.on_reconnect(env.guild))
+        await asyncio.sleep(0)
+        env.tts.on_disconnect()
+    await reconnecting
+    assert env.tts._reading.held
+    await env.tts.on_reconnect(env.guild)
+    assert env.tts._reading.open
+
+
+@pytest.mark.parametrize("voice_alive", [True, False])
+async def test_goes_back_after_a_new_gateway_session(env, voice_alive):
+    """READY makes discord.py forget its voice connections and build new objects."""
+    await start(env)
+    old = env.guild.voice_client
+    env.tts.on_disconnect()
+    closed = []
+    leave = old.disconnect
+
+    async def disconnect(*, force=False):
+        closed.append(force)
+        await leave(force=force)
+
+    old.disconnect, old.connected = disconnect, voice_alive
+    env.guild.voice_client = None
+    await asyncio.sleep(0.03)
+    guild = Guild()
+    room = Room(guild, 1)
+    Member(guild, 10).place(room)
+    env.tts.bot.guild = guild
+    await env.tts.on_reconnect(guild)
+    await env.tts.on_reconnect(guild)
+    assert closed == [True] and env.tts._reading.open and guild.voice_client.connected
+    assert not room.sent and [id for id, _ in room.edits] == [101]
+
+
+async def test_deleted_notice_is_posted_again(env):
+    await start(env)
+    voice = env.guild.voice_client
+    voice.hold = True
+    env.tts.on_message(message(env.member, env.room, "하나"))
+    await until(lambda: voice.playing)
+    await env.tts.on_message_delete(1, 5)
+    await env.tts.on_message_delete(2, 101)
+    assert voice.playing and len(env.room.sent) == 1
+    env.room.gone.add(101)
+    deleting = asyncio.create_task(env.tts.on_message_delete(1, 101))
+    await until(lambda: voice.playing is None)
+    assert not env.tts._reading.open
+    await deleting
+    assert env.tts._reading.open and len(env.room.sent) == 2
+    assert json.loads(env.store.get_setting(READING_KEY))["message"] == 102
+    env.room.send_error = http_error(discord.Forbidden, 403)
+    await env.tts.on_message_delete(1, 102)
+    assert env.tts._reading is None and env.guild.voice_client is None
+
+
+async def test_notice_deleted_before_its_id_is_known(env):
+    send = env.room.send
+
+    async def slow(**options):
+        sent = await send(**options)
+        await asyncio.sleep(0.02)
+        return sent
+
+    env.room.send = slow
+    starting = asyncio.create_task(start(env))
+    await until(lambda: env.room.sent)
+    env.room.gone.add(101)
+    await asyncio.gather(starting, env.tts.on_message_delete(1, 101))
+    assert env.tts._reading.open and env.tts._reading.message_id == 102
+
+
+async def test_changing_the_channel_updates_the_notice(env):
+    source = Room(env.guild, 3)
+    await start(env)
+    press = Press(env.member)
+    await env.tts.set_channel(press, source)
+    assert "<#3>" in str(env.room.edits[-1][1].to_components()) and env.tts._reading.open and press.said
+    await env.tts.set_channel(Press(env.member), None)
+    assert "<#3>" not in str(env.room.edits[-1][1].to_components())
+    env.room.gone.add(101)
+    await env.tts.set_channel(Press(env.member), source)
+    assert "<#3>" in str(env.room.sent[-1].to_components()) and env.tts._reading.message_id == 102
+
+
 async def test_deleted_card_and_deleted_room(env):
     await start(env)
     env.room.gone.add(101)
@@ -679,14 +813,17 @@ async def test_goes_back_to_the_room_after_a_restart(env):
     await start(env)
     await restart(env)
     await env.tts.tick(env.guild)
-    assert env.tts.is_on(1) and len(env.room.sent) == 1 and not env.room.edits
+    assert env.tts._reading.open and len(env.room.sent) == 1
+    assert [(id, type(card)) for id, card in env.room.edits] == [(101, ReadingCard)]
     await start(env)
-    assert env.room.edits[0][0] == 101
+    assert env.room.edits[-1][0] == 101 and not isinstance(env.room.edits[-1][1], ReadingCard)
     env.tts._reading = None
 
 
-async def test_restart_before_the_notice_posts_it(env):
-    record = {"channel": 1, "message": None, "used": time.time()}
+@pytest.mark.parametrize("message_id", [None, 55])
+async def test_restart_without_a_notice_posts_it(env, message_id):
+    env.room.gone.add(55)  # deleted during the restart
+    record = {"channel": 1, "message": message_id, "used": time.time()}
     env.store.set_setting(READING_KEY, json.dumps(record))
     await env.tts.tick(env.guild)
     assert env.tts._reading.open and len(env.room.sent) == 1

@@ -429,8 +429,9 @@ class SteamApi:
         )
         return Overview(game, extras or Extras(), players) if game is not None else None
 
-    async def prices(self, appids: list[int]) -> dict[int, Price] | None:
-        """None when any part is missing; games without a price are left out."""
+    async def prices(self, appids: list[int], *, fresh: bool = False) -> dict[int, Price] | None:
+        """None when any part is missing; games without a price are left out. `fresh` asks
+        Steam again, for prices that decide what a member gets told."""
         prices: dict[int, Price] = {}
         ordered = sorted(set(appids))
         for start in range(0, len(ordered), PRICES_PER_REQUEST):
@@ -440,6 +441,8 @@ class SteamApi:
                 params = {"appids": ids, "cc": "kr", "l": "koreana", "filters": "price_overview"}
                 return parse_prices(await self._get(DETAILS_URL, params))
 
+            if fresh:
+                self._cache.pop(("prices", ids), None)
             part = await self._cached(("prices", ids), HOUR, load)
             if part is None:
                 return None

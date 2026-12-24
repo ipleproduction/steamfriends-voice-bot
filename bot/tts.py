@@ -111,11 +111,19 @@ def _shorten_run(match: re.Match[str]) -> str:
 
 
 def _without_hidden(text: str) -> str:
-    """Drop spoilers and code. Both are found in the original text, because removing one
-    first could uncover the inside of the other."""
-    shown = list(text)
-    for pattern in (r"\|\|.*?\|\|", r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)"):
-        for match in re.finditer(pattern, text, re.DOTALL):
+    """Drop spoilers and code, and rather too much than too little.
+
+    Bars inside code or after a backslash can pair up wrongly and uncover a spoiler, so
+    everything between the first and the last bars goes. Code is looked for in every way
+    the backticks could be read."""
+
+    def blank(pattern: str, source: str) -> str:
+        return re.sub(pattern, lambda m: " " * len(m[0]), source, flags=re.DOTALL)
+
+    without_spoilers = blank(r"\|\|.*\|\|", text)
+    shown = list(without_spoilers)
+    for reading in (text, without_spoilers, blank(r"\\[^\w\s]", text)):
+        for match in re.finditer(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)", reading, re.DOTALL):
             shown[match.start() : match.end()] = " " * len(match[0])
     return "".join(shown)
 
@@ -162,8 +170,7 @@ def message_text(message: discord.Message) -> str:
 
     def resolve(kind: str, id: int) -> str:
         if kind == "#":
-            channel = guild.get_channel(id)
-            return spoken_name(channel.name) if channel else "채널"
+            return "채널"  # its name may be hidden from somebody in the room
         if kind == "@&":
             role = guild.get_role(id)
             return spoken_name(role.name) if role else "역할"
@@ -265,6 +272,8 @@ class Reading:
         self.message_id: int | None = None
         # The room where the notice about Microsoft stands. Nothing is read anywhere else.
         self.notified_room_id: int | None = None
+        # While Discord is unreachable nobody knows who has joined, so nothing is said.
+        self.held = False
         self.queue: deque[Line] = deque()
         self.task: asyncio.Task[None] | None = None
         self._added = asyncio.Event()
@@ -299,7 +308,7 @@ class Reading:
     @property
     def open(self) -> bool:
         """Whether messages may be read in the room the bot is in now."""
-        return self.room is not None and self.room.id == self.notified_room_id
+        return not self.held and self.room is not None and self.room.id == self.notified_room_id
 
     def _allowed(self, line: Line) -> bool:
         return self.open and _may_hear(line, self.room)
@@ -312,6 +321,13 @@ class Reading:
         if self._current is not None and not self._allowed(self._current):
             self._current.drop()
             self.voice.stop()
+
+    def hold(self) -> None:
+        self.held = True
+        self.recheck()
+
+    def release(self) -> None:
+        self.held, self._lost_at = False, None
 
     def add(self, line: Line) -> None:
         self.used = time.time()
@@ -353,7 +369,7 @@ class Reading:
     async def run(self) -> str:
         """Read until there is a reason to stop, and return it."""
         while True:
-            reason = self.ending()
+            reason = None if self.held else self.ending()
             if reason is not None:
                 return reason
             if not self.queue:
@@ -533,6 +549,7 @@ class TTS:
         self.engine: Engine = engine or EdgeEngine()
         self._reading: Reading | None = None
         self._leaving: int | None = None  # the room being left because a member asked
+        self._held = False  # between losing Discord and knowing again who is in voice
         self._lock = asyncio.Lock()  # held while joining, leaving or moving
 
     def views(self) -> list[discord.ui.LayoutView]:
@@ -550,13 +567,16 @@ class TTS:
         raw = self.store.get_setting(CHANNEL_KEY)
         return int(raw) if raw else None
 
-    def _save(self, reading: Reading) -> None:
-        record = {
+    @staticmethod
+    def _record(reading: Reading) -> dict[str, Any]:
+        return {
             "channel": reading.card_channel_id,
             "message": reading.message_id,
             "used": reading.used,
         }
-        self.store.set_setting(READING_KEY, json.dumps(record))
+
+    def _save(self, reading: Reading) -> None:
+        self.store.set_setting(READING_KEY, json.dumps(self._record(reading)))
 
     def _take_record(self) -> dict[str, Any] | None:
         raw = self.store.get_setting(READING_KEY)
@@ -605,6 +625,7 @@ class TTS:
             log.warning("could not join voice: %s", exc or type(exc).__name__)
             raise ui.Refusal("음성방에 들어가지 못했어요. 잠시 뒤 다시 불러 주세요.") from exc
         reading = Reading(voice, self.engine, self.voice_of, used)
+        reading.held = self._held
         self._reading = reading
         reading.task = asyncio.create_task(self._run(reading))
         return reading
@@ -621,6 +642,8 @@ class TTS:
             async with self._lock:
                 if self._reading is not reading:
                     return
+                if reading.held:
+                    continue  # on_reconnect() decides
                 # Somebody may have come back or written while this waited for the lock.
                 if reason == "gone" or reading.ending() is not None:
                     await self._close(reading, reason)
@@ -636,19 +659,30 @@ class TTS:
 
     async def _leave(self, reading: Reading, reason: str) -> None:
         self._take_record()
+        await self._hang_up(reading)
+        await self._finish_card(reading.card_channel_id, reading.message_id, reason)
+
+    def _is_new_session(self, reading: Reading) -> bool:
+        """Whether discord.py has rebuilt everything since. Resuming keeps the same objects."""
+        channel = self.bot.get_channel(reading.card_channel_id)
+        return channel is not None and channel.guild is not reading.guild
+
+    async def _hang_up(self, reading: Reading) -> None:
         if reading.task is not None and reading.task is not asyncio.current_task():
             reading.task.cancel()
             await asyncio.gather(reading.task, return_exceptions=True)
         reading.clear()
-        # Discord starting a new session makes discord.py forget a connection that still lives.
-        # A replacement must be left alone: disconnecting twice would remove it.
-        forgotten = reading.guild.voice_client is None and reading.voice.is_connected()
+        # Discord starting a new session makes discord.py forget the connection, but its own
+        # attempts to reconnect go on and would end the next connection. A replacement must
+        # be left alone: disconnecting twice would remove it.
+        forgotten = reading.guild.voice_client is None and (
+            reading.voice.is_connected() or self._is_new_session(reading)
+        )
         if reading.registered or forgotten:
             try:
                 await reading.voice.disconnect(force=True)
             except Exception:
                 log.warning("could not leave voice", exc_info=True)
-        await self._finish_card(reading.card_channel_id, reading.message_id, reason)
 
     async def _finish_card(self, channel_id: int, message_id: int | None, reason: str) -> None:
         channel = self.bot.get_channel(channel_id)
@@ -659,6 +693,10 @@ class TTS:
             await ui.within(REQUEST_SECONDS, ui.redraw(message, ended_card(reason)))
         except NETWORK_ERRORS as exc:
             log.warning("could not finish the reading card: %s", exc or type(exc).__name__)
+
+    def _reading_card(self) -> ReadingCard:
+        channel_id = self.channel_id()
+        return ReadingCard(self, f"<#{channel_id}>" if channel_id else None)
 
     async def _post_card(self, reading: Reading, room: discord.VoiceChannel) -> bool:
         """Reading starts only once this notice stands. False when it could not be posted."""
@@ -673,27 +711,47 @@ class TTS:
 
         reading.card_channel_id, reading.message_id = room.id, None
         self._save(reading)
-        channel_id = self.channel_id()
-        card = ReadingCard(self, f"<#{channel_id}>" if channel_id else None)
         try:
-            await keep(await ui.within(REQUEST_SECONDS, ui.post(room, card), late=keep))
+            await keep(await ui.within(REQUEST_SECONDS, ui.post(room, self._reading_card()), late=keep))
         except NETWORK_ERRORS as exc:
             log.warning("could not post the reading card: %s", exc or type(exc).__name__)
             return False
         return True
 
+    async def _refresh_card(self, reading: Reading, room: discord.VoiceChannel) -> bool:
+        """Bring the notice up to date, which also shows whether it still stands."""
+        if reading.message_id is None or reading.card_channel_id != room.id:
+            return False
+        message = room.get_partial_message(reading.message_id)
+        try:
+            if not await ui.within(REQUEST_SECONDS, ui.redraw(message, self._reading_card())):
+                return False
+        except NETWORK_ERRORS as exc:
+            log.warning("could not refresh the reading card: %s", exc or type(exc).__name__)
+            return False
+        reading.notified_room_id = room.id
+        self._save(reading)
+        return True
+
+    async def _notify(self, reading: Reading) -> None:
+        """Make sure a valid notice stands in the room the bot is in, or leave."""
+        room, old = reading.room, (reading.card_channel_id, reading.message_id)
+        if await self._refresh_card(reading, room):
+            return
+        posted = await self._post_card(reading, room)
+        if not posted:
+            await self._close(reading, "gone")
+        if old[0] != room.id:
+            await self._finish_card(*old, "moved" if posted else "gone")
+
     async def _check(self, reading: Reading) -> None:
-        if self.bot.is_closed():
+        if self.bot.is_closed() or reading.held:
             return  # shutting down also leaves the room, but the record must stay
         reason = reading.ending()
         if reason is not None:
             await self._close(reading, reason)
-        elif reading.room.id != reading.card_channel_id:
-            old = reading.card_channel_id, reading.message_id
-            posted = await self._post_card(reading, reading.room)
-            if not posted:
-                await self._close(reading, "gone")
-            await self._finish_card(*old, "moved" if posted else "gone")
+        elif reading.room.id != reading.notified_room_id:
+            await self._notify(reading)
 
     # what members do ----------------------------------------------------
 
@@ -820,8 +878,52 @@ class TTS:
             if self._reading is not None:
                 await self._check(self._reading)
 
-    async def tick(self, guild: discord.Guild) -> None:
+    def on_disconnect(self) -> None:
+        """Call when the gateway is lost or the guild becomes unavailable. The voice
+        connection may live on, but who listens to it is no longer known."""
+        self._held = True
+        if self._reading is not None:
+            self._reading.hold()
+
+    async def on_reconnect(self, guild: discord.Guild) -> None:
+        """Call once the voice states are fresh again; more than once does no harm."""
         if guild.unavailable:
+            return
+        self._held = False
+        async with self._lock:
+            reading = self._reading
+            if reading is None or self._held:  # lost again while waiting
+                return
+            if reading.registered or guild is reading.guild:
+                reading.release()
+                await self._check(reading)
+                return
+            # A new session: Discord has taken the bot out of the room.
+            self._reading = None
+            self._take_record()
+            await self._hang_up(reading)
+            await self._resume(guild, self._record(reading))
+
+    async def on_message_delete(self, channel_id: int, message_id: int) -> None:
+        """Call for every deleted message, cached or not. Reading needs its notice."""
+        if self._is_notice(channel_id, message_id):
+            self._reading.notified_room_id = None
+            self._reading.recheck()
+        elif not self._lock.locked():  # otherwise the notice may just be on its way
+            return
+        async with self._lock:
+            if self._is_notice(channel_id, message_id):
+                self._reading.message_id = self._reading.notified_room_id = None
+                self._reading.recheck()
+                self._save(self._reading)
+                await self._check(self._reading)
+
+    def _is_notice(self, channel_id: int, message_id: int) -> bool:
+        reading = self._reading
+        return reading is not None and (reading.card_channel_id, reading.message_id) == (channel_id, message_id)
+
+    async def tick(self, guild: discord.Guild) -> None:
+        if guild.unavailable or self._held:
             return
         async with self._lock:
             if self._reading is not None:
@@ -842,30 +944,41 @@ class TTS:
             except ui.Refusal as exc:
                 log.warning("could not go back to the room: %s", exc)
             else:
-                if record["message"] is None:  # stopped before the notice was posted
-                    if not await self._post_card(reading, reading.room or room):
-                        await self._close(reading, "gone")
-                    return
-                reading.message_id, reading.notified_room_id = record["message"], room.id
+                reading.message_id = record["message"]
                 self._save(reading)
+                if reading.room is not None:  # otherwise reading ends by itself
+                    await self._notify(reading)  # the notice may have been deleted meanwhile
                 return
         await self._finish_card(record["channel"], record["message"], "gone")
 
     # commands -----------------------------------------------------------
 
     async def set_channel(self, interaction: discord.Interaction, channel: discord.TextChannel | None) -> None:
+        await _defer(interaction)
         if channel is None:
             self.store.set_setting(CHANNEL_KEY, "")
+            await self._source_changed()
             await ui.reply(interaction, "이제 음성방 채팅에 쓴 글만 읽어요.")
             return
         if not channel.permissions_for(channel.guild.me).view_channel:
             raise ui.Refusal(f"{channel.mention} 채널이 저에게 안 보여요. 채널 권한에서 봇에게 채널 보기를 켜 주세요.")
         self.store.set_setting(CHANNEL_KEY, str(channel.id))
+        await self._source_changed()
         await ui.reply(
             interaction,
             f"읽어주는 방에 있는 사람이 {channel.mention}에 쓴 글도 읽어요.\n"
             "그 채널을 못 보는 사람이 방에 있으면 읽지 않아요.",
         )
+
+    async def _source_changed(self) -> None:
+        """The notice names the channel, so reading pauses until it is right again."""
+        if self._reading is not None:
+            self._reading.notified_room_id = None
+            self._reading.recheck()
+        async with self._lock:
+            if self._reading is not None:
+                self._reading.notified_room_id = None
+                await self._check(self._reading)
 
     def commands(self) -> list[app_commands.Command | app_commands.Group]:
         @app_commands.command(name="읽어줘", description="지금 있는 음성방에서 채팅 읽어주기를 켜고 꺼요")

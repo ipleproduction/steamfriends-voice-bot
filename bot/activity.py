@@ -896,12 +896,16 @@ class Activity:
             # Claimed first, so that a role that cannot be given is tried once a day.
             self.store.set_setting(QUIET_RUN_KEY, str(today))
             last = self._last_active_days(guild, self._open_voice())
-            for uid, days in self._quiet_days(last).items():
+            quiet = self._quiet_days(last)
+            # All rows before the first request: whoever writes something while others get
+            # their role has a row to lose, and is skipped.
+            for uid, days in quiet.items():
                 if days >= rule.warn_days:
                     self.conn.execute(
                         "INSERT OR IGNORE INTO activity_quiet (user_id, since) VALUES (?, ?)",
                         (uid, last[uid]),
                     )
+            for uid, days in quiet.items():
                 if days >= rule.role_days:
                     if guild.unavailable:
                         return

@@ -554,6 +554,50 @@ async def test_reported_members_cost_nothing_until_there_is_news(env, monkeypatc
     assert len(env.staff) == 1
 
 
+async def test_message_before_the_authors_turn_in_the_daily_run(env):
+    first, second = env.member(1), env.member(2)
+    env.quiet(1, 1)
+    env.at(3, 13)
+    first.hold = asyncio.Event()
+    run = asyncio.create_task(env.a.tick(env.guild))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert first.calls == ["add"]
+    await asyncio.wait({said := asyncio.create_task(env.say(2))}, timeout=0.01)
+    first.hold.set()
+    await asyncio.gather(run, said)
+    assert second.calls == [] and "user2" not in env.staff[0]
+
+
+async def test_hand_over_from_the_old_bot(env, store):
+    """Rows entered by hand on the first day: role holders, and streaks as of the day before."""
+    store.set_setting(mod.CHANNEL_KEY, str(NEWS))
+    env.quiet(1, 2)
+    first = env.a.first_day
+    held = [env.member(id) for id in (1, 2)]
+    for member in held:
+        member.roles, member.on_discord = [env.guild.roles[7]], {7}
+        store.conn.execute(
+            "INSERT INTO activity_quiet (user_id, since, warned_told, role_id, role_told)"
+            " VALUES (?, ?, ?, 7, ?)",
+            (member.id, first, first, first),
+        )
+    for id, days, best in ((3, 90, 90), (4, 90, 90), (5, 20, 20), (6, 13, 13), (7, 29, 60), (8, 40, 40)):
+        env.member(id)
+        store.conn.execute("INSERT INTO activity_carry VALUES (?, ?, ?, ?)", (id, first - 1, days, best))
+        if id != 8:
+            await env.say(id)
+    for hour in (0, 12, 13):
+        env.at(2, hour)
+        await env.a.tick(env.guild)
+    assert len(env.news) == 1 and env.news[0].count("일 연속") == 1  # only a real milestone
+    assert "**user6** · 14일 연속" in env.news[0] and "최고 기록" not in env.news[0]
+    assert env.current(8) == 40  # the first day breaks nothing
+    assert [m.calls for m in held] == [[], []] and env.staff == []
+    await env.say(1)
+    assert held[0].on_discord == set() and held[1].on_discord == {7}
+
+
 async def test_failed_staff_card_is_sent_again_with_everything(env):
     env.member(1)
     env.quiet(1, 1)

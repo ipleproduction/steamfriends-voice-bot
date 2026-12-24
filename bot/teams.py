@@ -60,6 +60,26 @@ def people_in(room: discord.VoiceChannel | discord.StageChannel, count: int) -> 
     return people
 
 
+def refuse_outsiders(
+    channel: discord.abc.GuildChannel | discord.Thread, room: discord.VoiceChannel | discord.StageChannel
+) -> None:
+    """The card names who is in the room, so everyone who can read it must see the room too."""
+    if channel.id == room.id:
+        return
+    guild = room.guild
+    readers: list[discord.Member | discord.Role] = [m for m in guild.members if not m.bot]
+    if not guild.chunked:
+        readers.append(guild.default_role)  # stands in for the members not loaded yet
+    for reader in readers:
+        if (
+            channel.permissions_for(reader).view_channel
+            and not room.permissions_for(reader).view_channel
+        ):
+            raise ui.Refusal(
+                "이 채널에는 그 통화방을 볼 수 없는 사람도 있어요. 통화방 채팅에서 **/팀나누기**를 해주세요."
+            )
+
+
 class TeamsCard(ui.Card):
     """`teams` holds the people ready to print."""
 
@@ -123,6 +143,7 @@ class Teams:
         if voice is None or voice.channel is None:
             raise ui.Refusal("먼저 통화방에 들어간 뒤 해주세요. 그 방 사람들로 팀을 나눠요.")
         room = voice.channel
+        refuse_outsiders(interaction.channel, room)
         teams = split(people_in(room, team_count), team_count)
         card = self._card(interaction.guild, room.id, teams)
         # Answered before waiting for the lock, which a slow redraw may hold for long.
@@ -150,6 +171,7 @@ class Teams:
                 raise ui.Refusal("끝난 팀 나누기예요. 통화방에서 **/팀나누기**를 새로 해주세요.")
             if interaction.user.id not in room.voice_states:
                 raise ui.Refusal(f"{room.mention}에 있는 사람만 다시 섞을 수 있어요.")
+            refuse_outsiders(interaction.channel, room)
             before = json.loads(row[1])
             teams = split(people_in(room, len(before)), len(before), before)
             # A request that outlives the wait still lands, so what it shows is stored first.

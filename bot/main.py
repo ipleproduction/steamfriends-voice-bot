@@ -143,7 +143,7 @@ class VoiceBot(discord.Client):
         self._gateway_up = False
         self._announce_task: asyncio.Task | None = None
         self._warned_permanent: str | None = None
-        self._install_guild_delete_hook()
+        self._install_outage_hooks()
         self.service = StatsService(store, self.tracker, cfg.complete_max_missing_seconds, time.time)
         self.announcer = Announcer(
             store=store,
@@ -282,7 +282,9 @@ class VoiceBot(discord.Client):
         """Begin observing if the guild is usable. `fresh` restarts even when already
         observing (used after RESUME, whose replayed events carry no timestamps)."""
         guild = self._guild()
-        if self._closing or guild is None or (self.tracker.connected and not fresh):
+        if self._closing or not self._gateway_up or guild is None:
+            return
+        if self.tracker.connected and not fresh:
             return
         self.tracker.begin_observation()
         _, names = self._snapshot(guild)
@@ -312,8 +314,9 @@ class VoiceBot(discord.Client):
         if self.get_guild(self.cfg.guild_id) is None:
             log.warning("bot is not in guild %s yet; waiting for an invite", self.cfg.guild_id)
             return
-        await self._sync_commands()
         self._start_observing()
+        await self._resume_speech()
+        await self._sync_commands()
         guild = self._guild()
         if guild is not None:
             await self.entrance.clear_left_members(guild)
@@ -321,15 +324,28 @@ class VoiceBot(discord.Client):
     async def on_guild_available(self, guild: discord.Guild) -> None:
         if guild.id == self.cfg.guild_id:
             self._start_observing()
+            await self._resume_speech()
 
-    def _install_guild_delete_hook(self) -> None:
-        """Drop our guild's cached voice states when it becomes unavailable.
+    async def _resume_speech(self) -> None:
+        """Reading aloud pauses while the bot cannot see who is in the room."""
+        guild = self._guild()
+        if guild is None or not self._gateway_up or self._closing:
+            return
+        try:
+            await self.tts.on_reconnect(guild)
+        except Exception:
+            log.exception("could not resume reading aloud")
+
+    def _install_outage_hooks(self) -> None:
+        """Drop our guild's cached voice states when it becomes unavailable, and members
+        who left meanwhile when it comes back.
 
         discord.py keeps the cached Guild across an outage and, when GUILD_CREATE
         brings it back, only adds the voice states it receives, so members who left
         during the outage would linger. The clear must happen when GUILD_DELETE is
         parsed, not in on_guild_unavailable: handlers run as later tasks, after a
         replayed GUILD_CREATE may already have loaded the fresh states.
+        A member kept by mistake would leave guild.chunked false for good.
         Private API: discord.py is pinned in requirements.txt.
         """
         parsers = self._connection.parsers
@@ -350,6 +366,23 @@ class VoiceBot(discord.Client):
             original(data)
 
         parsers["GUILD_DELETE"] = guild_delete
+        create = parsers["GUILD_CREATE"]
+
+        def guild_create(data: dict) -> None:
+            try:
+                members = data.get("members", [])
+                if int(data["id"]) == self.cfg.guild_id and len(members) == data.get("member_count"):
+                    guild = self.get_guild(self.cfg.guild_id)
+                    cached = getattr(guild, "_members", None)
+                    if isinstance(cached, dict):
+                        present = {int(m["user"]["id"]) for m in members}
+                        for user_id in cached.keys() - present:
+                            del cached[user_id]
+            except Exception:
+                log.exception("dropping members who left during a guild outage failed")
+            create(data)
+
+        parsers["GUILD_CREATE"] = guild_create
 
     def _resync_now(self) -> None:
         guild = self._guild()
@@ -359,6 +392,7 @@ class VoiceBot(discord.Client):
     async def on_guild_unavailable(self, guild: discord.Guild) -> None:
         if guild.id == self.cfg.guild_id:
             self.tracker.mark_disconnected()
+            self.tts.on_disconnect()
 
     async def on_guild_join(self, guild: discord.Guild) -> None:
         if not self.cfg.guild_id:
@@ -379,10 +413,12 @@ class VoiceBot(discord.Client):
     async def on_disconnect(self) -> None:
         self._gateway_up = False
         self.tracker.mark_disconnected()
+        self.tts.on_disconnect()
 
     async def on_resumed(self) -> None:
         self._gateway_up = True
         self._start_observing(fresh=True)
+        await self._resume_speech()
 
     async def on_voice_state_update(
         self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState
@@ -437,17 +473,20 @@ class VoiceBot(discord.Client):
             await self.streaks.on_message(message)
 
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
-        self._forget_messages(payload.guild_id, [payload.message_id])
+        await self._forget_messages(payload.guild_id, payload.channel_id, [payload.message_id])
 
     async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent) -> None:
-        self._forget_messages(payload.guild_id, payload.message_ids)
+        await self._forget_messages(payload.guild_id, payload.channel_id, payload.message_ids)
 
-    def _forget_messages(self, guild_id: int | None, message_ids: Iterable[int]) -> None:
+    async def _forget_messages(
+        self, guild_id: int | None, channel_id: int, message_ids: Iterable[int]
+    ) -> None:
         if guild_id != self.cfg.guild_id or self._closing:
             return
         for message_id in message_ids:
             for feature in (self.party, self.teams, self.meetups):
                 feature.on_message_delete(message_id)
+            await self.tts.on_message_delete(channel_id, message_id)
 
     async def on_message_delete(self, message: discord.Message) -> None:
         if self._ours(message.guild):

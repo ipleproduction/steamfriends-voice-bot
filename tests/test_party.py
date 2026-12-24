@@ -437,6 +437,23 @@ async def test_no_start_ping_for_a_card_deleted_during_downtime(env):
     assert not channel.pings and not parties._select("1")
 
 
+@pytest.mark.parametrize("action, expected", [("close", []), ("leave", [[1, 4]])])
+async def test_start_ping_follows_changes_made_during_the_promotion_ping(env, action, expected):
+    parties, channel, guild, clock = env
+    party = await make(env, size=2)
+    for user in (2, 3, 4):
+        await press(env, party, "join", user)
+    channel.pings.clear()
+    guild.members.discard(2)  # so 3 moves up
+    clock.set(party.starts_at + 30)
+    channel.delay = 0.05
+    tick = asyncio.create_task(parties.tick(guild))
+    await asyncio.sleep(0.02)
+    await press(env, party, action, 1 if action == "close" else 3)
+    await tick
+    assert [ids for text, ids in channel.pings if "시작할 시간" in text] == expected
+
+
 async def test_start_ping_waits_for_a_reachable_card(env):
     parties, channel, guild, clock = env
     party = await make(env)
