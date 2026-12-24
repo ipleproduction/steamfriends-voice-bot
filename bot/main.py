@@ -7,26 +7,34 @@ import io
 import logging
 import signal
 import time
-from typing import Iterable, Iterator
+from typing import Awaitable, Callable, Iterable, Iterator
 
 import discord
 from aiohttp import web
 from discord import app_commands
 
 from . import ui
+from .activity import Activity
+from .anon import Anon
 from .announcer import ANNOUNCE_CHANNEL_KEY, Announcer, LookupUnavailable, PermanentSendError
 from .api import make_app
 from .callroom import CallRooms, MemberCount, RoomPanel, build_call_group
 from .config import Config
 from .entrance import Entrance, build_entrance_group
 from .guestroom import GuestRooms, build_guest_group
+from .guide import build_guide_command
+from .meetup import Meetups
+from .party import Parties
 from .report import Ranking, coverage_note, csv_bytes, format_duration, ranking, short_kst
 from .serverlog import ServerLog, build_log_group
 from .service import StatsService
 from .stats import MonthStats, month_of, parse_month, previous_month
+from .steam import Steam
 from .store import Store
+from .teams import Teams
 from .tickets import ClosedTicket, OpenTicket, Panel, Tickets, build_ticket_group
 from .tracker import Occupant, Tracker, desired_states
+from .tts import TTS
 from .verify import SiteClient, Verifier, VerifyView, build_verify_group
 
 log = logging.getLogger("voicebot")
@@ -101,6 +109,15 @@ class DiscordPoster:
         return sorted(found, key=lambda m: m.id)
 
 
+class Commands(app_commands.CommandTree):
+    async def on_error(
+        self, interaction: discord.Interaction, error: app_commands.AppCommandError
+    ) -> None:
+        command = interaction.command
+        if command is None or not command._has_any_error_handlers():
+            await ui.report(interaction, error)
+
+
 class VoiceBot(discord.Client):
     def __init__(self, cfg: Config, store: Store) -> None:
         intents = discord.Intents.none()
@@ -137,7 +154,7 @@ class VoiceBot(discord.Client):
             announce_hour_kst=cfg.announce_hour_kst,
             clock=time.time,
         )
-        self.tree = app_commands.CommandTree(self)
+        self.tree = Commands(self)
         self.verifier = (
             Verifier(self, SiteClient(cfg.site_url, cfg.site_bot_key)) if cfg.verification_enabled else None
         )
@@ -148,7 +165,18 @@ class VoiceBot(discord.Client):
         self.server_log = ServerLog(self)
         self.tickets = Tickets(self)
         self._log_task: asyncio.Task | None = None
-        self._sweep_task: asyncio.Task | None = None
+        self.party = Parties(self)
+        self.teams = Teams(self)
+        self.meetups = Meetups(self)
+        self.steam = Steam(self)
+        self.streaks = Activity(self)
+        self.tts = TTS(self)
+        self.anon = Anon(self)
+        # Each of these has views(), commands() and tick(guild).
+        self.features = (
+            self.party, self.teams, self.meetups, self.steam, self.streaks, self.tts, self.anon
+        )
+        self._jobs: dict[str, asyncio.Task] = {}
         self._runner: web.AppRunner | None = None
         self._tick_task: asyncio.Task | None = None
         self._announce_retry_at = 0.0
@@ -168,6 +196,12 @@ class VoiceBot(discord.Client):
             self.tree.add_command(build_ticket_group(self.tickets), guild=guild)
             for view in (Panel, OpenTicket, ClosedTicket):
                 self.add_view(view(self.tickets))
+            self.tree.add_command(build_guide_command(), guild=guild)
+            for feature in self.features:
+                for command in feature.commands():
+                    self.tree.add_command(command, guild=guild)
+                for view in feature.views():
+                    self.add_view(view)
             if self.verifier is not None:
                 self.tree.add_command(build_verify_group(self.verifier), guild=guild)
                 self.add_view(VerifyView(self.verifier))
@@ -186,6 +220,9 @@ class VoiceBot(discord.Client):
             self._tick_task.cancel()
         if self._log_task is not None:
             self._log_task.cancel()
+        for job in self._jobs.values():
+            job.cancel()
+        await self.steam.close()
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
@@ -350,7 +387,11 @@ class VoiceBot(discord.Client):
     async def on_voice_state_update(
         self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState
     ) -> None:
-        if self._closing or member.guild.id != self.cfg.guild_id or member.bot:
+        if self._closing or member.guild.id != self.cfg.guild_id:
+            return
+        if member == member.guild.me:
+            await self.tts.on_voice(member, before, after)  # moved or disconnected
+        if member.bot:
             return
         self.store.upsert_name(member.id, member.display_name, time.time())
         self._sync(member.guild)
@@ -359,6 +400,7 @@ class VoiceBot(discord.Client):
         await asyncio.gather(
             self.guest_rooms.on_voice(member, before, after),
             self.call_rooms.on_voice(member, before, after),
+            self.tts.on_voice(member, before, after),
         )
 
     def _ours(self, guild: discord.Guild | None) -> bool:
@@ -375,6 +417,7 @@ class VoiceBot(discord.Client):
             guild = self._guild()
             if guild is not None:
                 await self.entrance.on_leave(guild, payload.user)
+                await self.meetups.on_member_remove(payload.user.id)
 
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
         guild = self._guild()
@@ -385,6 +428,24 @@ class VoiceBot(discord.Client):
         guild = self._guild()
         if guild is not None and payload.guild_id == guild.id:
             await self.entrance.on_reaction(guild, payload, add=False)
+
+    async def on_message(self, message: discord.Message) -> None:
+        if self._ours(message.guild):
+            self.tts.on_message(message)
+            await self.streaks.on_message(message)
+
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
+        self._forget_messages(payload.guild_id, [payload.message_id])
+
+    async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent) -> None:
+        self._forget_messages(payload.guild_id, payload.message_ids)
+
+    def _forget_messages(self, guild_id: int | None, message_ids: Iterable[int]) -> None:
+        if guild_id != self.cfg.guild_id or self._closing:
+            return
+        for message_id in message_ids:
+            for feature in (self.party, self.teams, self.meetups):
+                feature.on_message_delete(message_id)
 
     async def on_message_delete(self, message: discord.Message) -> None:
         if self._ours(message.guild):
@@ -409,6 +470,8 @@ class VoiceBot(discord.Client):
             self.call_rooms.on_channel_delete(channel.id)
             self.member_count.on_channel_delete(channel.id)
             self.tickets.on_channel_delete(channel.id)
+            for feature in (self.meetups, self.steam, self.streaks):
+                feature.on_channel_delete(channel.id)
 
     async def on_guild_update(self, before: discord.Guild, after: discord.Guild) -> None:
         if after.id == self.cfg.guild_id and before.afk_channel != after.afk_channel:
@@ -434,8 +497,7 @@ class VoiceBot(discord.Client):
             # the heartbeat (a late heartbeat is treated as a gap).
             if self._announce_task is None or self._announce_task.done():
                 self._announce_task = asyncio.create_task(self._announce_tick())
-            if self._sweep_task is None or self._sweep_task.done():
-                self._sweep_task = asyncio.create_task(self._sweep_tick())
+            self._start_jobs()
             await asyncio.sleep(self.cfg.heartbeat_seconds)
 
     def _heartbeat_tick(self) -> None:
@@ -447,16 +509,30 @@ class VoiceBot(discord.Client):
         if self.tracker.heartbeat():
             self._resync_now()
 
-    async def _sweep_tick(self) -> None:
+    def _start_jobs(self) -> None:
+        """One task per feature, so a slow one holds up only itself."""
         # Only with a trustworthy view of who is in voice.
         guild = self._guild()
         if self._closing or guild is None or not self.tracker.connected:
             return
-        for job in (self.guest_rooms.sweep, self.call_rooms.sweep, self.member_count.refresh):
-            try:
-                await job(guild)
-            except Exception:
-                log.exception("%s failed", job.__qualname__)
+        for job in (
+            self.guest_rooms.sweep,
+            self.call_rooms.sweep,
+            self.member_count.refresh,
+            *(feature.tick for feature in self.features),
+        ):
+            name = f"{type(job.__self__).__name__}.{job.__name__}"
+            running = self._jobs.get(name)
+            if running is None or running.done():
+                self._jobs[name] = asyncio.create_task(self._run_job(name, job, guild))
+
+    async def _run_job(
+        self, name: str, job: Callable[[discord.Guild], Awaitable[None]], guild: discord.Guild
+    ) -> None:
+        try:
+            await job(guild)
+        except Exception:
+            log.exception("%s failed", name)
 
     async def _announce_tick(self) -> None:
         # Announce only while observing: a disconnected bot sees a truncated month.
