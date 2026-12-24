@@ -151,7 +151,7 @@ async def test_two_presses_at_once_leave_card_and_record_equal(env, store):
     message_id = await start(env)
     await asyncio.gather(again(env, message_id, 1), again(env, message_id, 2))
     shown = text_of(env[1].cards[message_id])
-    assert all("\n".join(f"**회원{i}**" for i in team) in shown for team in stored(store)[0])
+    assert all(" · ".join(f"**회원{i}**" for i in team) in shown for team in stored(store)[0])
 
 
 async def test_failed_redraw_keeps_the_shown_teams(env, store):
