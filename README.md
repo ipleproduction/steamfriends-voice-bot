@@ -59,3 +59,7 @@ API를 외부에 열려면 `tunnel.env`에 Cloudflare 터널의 `TUNNEL_TOKEN`�
 pip install -r requirements.txt pytest pytest-asyncio pytest-aiohttp
 python -m pytest -q
 ```
+
+## 라이선스
+
+[MIT](LICENSE)
