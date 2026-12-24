@@ -553,6 +553,7 @@ class Parties:
                 self._add(party.id, user_id)
                 self._update(party.id, dirty=1, full_pinged=int(party.full_pinged or filled))
             await self._draw(party.id)
+            filled = filled and self._is_open(party.id)
         if filled:
             starts = discord.utils.format_dt(datetime.fromtimestamp(party.starts_at, KST), "R")
             await self._ping(party, people, f"다 모였어요! 시작은 {starts}예요.")
@@ -567,7 +568,13 @@ class Parties:
                 raise ui.Refusal("아직 참가하지 않았어요.")
             promoted = self._remove(party, {user_id})
             await self._draw(party.id)
+            if not self._is_open(party.id):
+                return
         await self._ping_promoted(party, promoted)
+
+    def _is_open(self, party_id: int) -> bool:
+        """False also after _draw found the card deleted."""
+        return bool(self._select("id = ? AND status = 'open'", party_id))
 
     def _remove(self, party: Party, gone: set[int]) -> list[int]:
         """Returns the members who moved up from the waiting list."""

@@ -297,8 +297,17 @@ class VoiceBot(discord.Client):
 
     # gateway events -----------------------------------------------------
 
-    async def on_ready(self) -> None:
+    @property
+    def online(self) -> bool:
+        """Whether the cache is current. False while missed events are being replayed."""
+        return self._gateway_up
+
+    async def on_connect(self) -> None:
         self._gateway_up = True
+
+    async def on_ready(self) -> None:
+        if not self._gateway_up:
+            return  # discord.py waits before this event, and the connection was lost meanwhile
         log.info(
             "logged in as %s; guilds: %s",
             self.user,
@@ -454,8 +463,9 @@ class VoiceBot(discord.Client):
             self.server_log.on_leave(payload.user)
             guild = self._guild()
             if guild is not None:
-                await self.entrance.on_leave(guild, payload.user)
+                # First, without waiting: they may come back and vote again.
                 await self.meetups.on_member_remove(payload.user.id)
+                await self.entrance.on_leave(guild, payload.user)
 
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
         guild = self._guild()

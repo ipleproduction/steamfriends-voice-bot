@@ -165,8 +165,9 @@ class TempRooms:
         return True
 
     async def _delete_if_empty(self, channel: discord.VoiceChannel) -> None:
-        # During an outage every room looks empty.
-        if channel.guild.unavailable:
+        # During an outage every room looks empty, and while events are replayed after a
+        # reconnect somebody may be inside already. sweep() comes back later.
+        if channel.guild.unavailable or not self.bot.online:
             return
         if channel.id in self.rooms() and not has_people(channel):
             await self._delete(channel)

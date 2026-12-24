@@ -149,6 +149,7 @@ class Teams:
         # Answered before waiting for the lock, which a slow redraw may hold for long.
         await interaction.response.defer(thinking=True)
         async with self._lock:
+            refuse_outsiders(interaction.channel, room)  # may have changed while waiting
             try:
                 sent = await interaction.followup.send(
                     view=card, allowed_mentions=ui.NO_MENTIONS, wait=True

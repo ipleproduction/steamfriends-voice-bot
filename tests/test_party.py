@@ -573,3 +573,14 @@ async def test_previews_views_and_commands(env):
     tree = discord.app_commands.CommandTree(discord.Client(intents=discord.Intents.none()))
     for command in (recruit, settings):
         command.to_dict(tree)
+
+
+async def test_nobody_is_called_to_a_deleted_card(env):
+    parties, channel, guild, _ = env
+    party = await make(env, size=2)
+    for user in (2, 3):
+        await press(env, party, "join", user)
+    channel.pings.clear()
+    channel.cards.clear()
+    await press(env, party, "leave", 2)  # 3 would move up
+    assert not channel.pings and not parties._select("1")

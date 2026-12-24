@@ -511,10 +511,10 @@ class Steam:
         before = self._untold(appid, price.percent)
         if not before:
             return True
-        db, users = self.store.conn, [row[0] for row in before]
+        db, users, now = self.store.conn, [row[0] for row in before], self._clock()
         db.executemany(
             "UPDATE steam_wishes SET told = ?, on_sale_at = ? WHERE user_id = ? AND appid = ?",
-            [(price.percent, self._clock(), uid, appid) for uid in users],
+            [(price.percent, now, uid, appid) for uid in users],
         )
         try:
             message = await ui.post(
@@ -525,9 +525,10 @@ class Steam:
                 ),
             )
         except Exception:
-            db.executemany(
-                "UPDATE steam_wishes SET told = ?, on_sale_at = ? WHERE user_id = ? AND appid = ?",
-                [(told, seen, uid, appid) for uid, told, seen in before],
+            db.executemany(  # not the wishes that were made anew meanwhile
+                "UPDATE steam_wishes SET told = ?, on_sale_at = ?"
+                " WHERE user_id = ? AND appid = ? AND told = ? AND on_sale_at = ?",
+                [(told, seen, uid, appid, price.percent, now) for uid, told, seen in before],
             )
             raise
         self._remember(message.id, shown.game)

@@ -93,7 +93,7 @@ def env(store):
     guild = Guild()
     lobby = guild.add(LOBBY)
     store.set_setting(LOBBY_KEY, str(LOBBY))
-    return GuestRooms(types.SimpleNamespace(store=store)), guild, lobby
+    return GuestRooms(types.SimpleNamespace(store=store, online=True)), guild, lobby
 
 
 async def enter(rooms, member, lobby, before=None):
@@ -210,7 +210,7 @@ async def test_failed_delete_is_retried_by_sweep(env):
 
 async def test_install_once_and_reports_missing_permissions(store):
     guild = Guild()
-    rooms = GuestRooms(types.SimpleNamespace(store=store))
+    rooms = GuestRooms(types.SimpleNamespace(store=store, online=True))
     category = types.SimpleNamespace(guild=guild)
     guild.me.guild_permissions = discord.Permissions(view_channel=True)
     assert "채널 관리" in await rooms.install(category) and guild.created == []

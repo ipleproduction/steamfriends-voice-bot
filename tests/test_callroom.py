@@ -34,7 +34,7 @@ def env(store):
     guild = CallGuild()
     lobby = guild.add(100)
     store.set_setting(CallRooms.lobby_key, "100")
-    return CallRooms(types.SimpleNamespace(store=store)), guild, lobby
+    return CallRooms(types.SimpleNamespace(store=store, online=True)), guild, lobby
 
 
 class Message:
@@ -190,6 +190,39 @@ async def test_leaving_a_locked_room_does_not_free_a_seat(env):
     friend.place(None)
     await rooms.on_voice(friend, state(room), state(None))
     assert room.user_limit == 0
+
+
+async def test_a_tightening_that_lands_after_an_unlock_is_undone(env):
+    rooms, guild, _ = env
+    _, room = await open_room(env)
+    friend = Member(guild, 2)
+    friend.place(room)
+    await RoomPanel(rooms).lock(Interaction(1, room))
+    friend.place(None)
+    plain_edit, unlocked = room.edit, False
+
+    async def edit(**changes):
+        nonlocal unlocked
+        if changes.get("user_limit") == 1 and not unlocked:
+            unlocked = True
+            await rooms.set_limit(room, 0)
+        return await plain_edit(**changes)
+
+    room.edit = edit
+    await rooms.keep_locked(room)
+    assert room.user_limit == 0 and not rooms.locked(room.id)
+
+
+async def test_no_room_is_deleted_while_missed_events_are_replayed(env):
+    rooms, guild, _ = env
+    owner, room = await open_room(env)
+    rooms.bot.online = False
+    owner.place(None)
+    await rooms.on_voice(owner, state(room), state(None))
+    assert room.id in rooms.rooms()
+    rooms.bot.online = True
+    await rooms.on_voice(owner, state(room), state(None))
+    assert room.id not in rooms.rooms()
 
 
 async def test_a_late_tightening_does_not_undo_an_unlock(env, monkeypatch):

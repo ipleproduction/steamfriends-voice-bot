@@ -893,3 +893,11 @@ async def test_cards_and_commands(env):
     for command in env.tts.commands():
         tree.add_command(command)
         assert command.to_dict(tree)
+
+
+async def test_moved_while_discord_was_unreachable(env):
+    await start(env)
+    env.tts.on_disconnect()
+    del env.room.voice_states[BOT]  # the fresh voice states have the bot elsewhere
+    await env.tts.on_reconnect(env.guild)
+    assert env.tts._reading is None and env.guild.voice_client is None

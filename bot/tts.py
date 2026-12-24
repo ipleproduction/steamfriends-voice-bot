@@ -895,6 +895,11 @@ class TTS:
             if reading is None or self._held:  # lost again while waiting
                 return
             if reading.registered or guild is reading.guild:
+                room = reading.room
+                if room is not None and guild.me.id not in room.voice_states:
+                    # Moved during the outage, which the voice connection was not told.
+                    await self._close(reading, "gone")
+                    return
                 reading.release()
                 await self._check(reading)
                 return

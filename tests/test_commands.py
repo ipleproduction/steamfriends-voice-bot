@@ -66,3 +66,13 @@ async def test_nothing_is_observed_while_the_gateway_is_down(store):
     bot._start_observing(fresh=True)
     assert not bot.tracker.connected
     await bot.close()
+
+
+async def test_a_delayed_ready_after_a_lost_connection_is_ignored(store):
+    bot = make_bot(store)
+    bot._guild = lambda: types.SimpleNamespace(id=42)
+    await bot.on_connect()
+    await bot.on_disconnect()
+    await bot.on_ready()
+    assert not bot.online and not bot.tracker.connected
+    await bot.close()

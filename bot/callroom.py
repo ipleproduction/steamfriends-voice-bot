@@ -133,13 +133,14 @@ class CallRooms(TempRooms):
         if room.id not in self.rooms() or not self.locked(room.id) or not 0 < people < room.user_limit:
             return
 
-        async def late(_: object) -> None:
+        async def settle(_: object) -> None:
             if room.id in self.rooms() and not self.locked(room.id):  # unlocked meanwhile
                 await room.edit(reason=self.reason, user_limit=self._limits.get(room.id, 0))
 
         try:
             request = room.edit(reason=self.reason, user_limit=people)
-            await ui.within(RENAME_TIMEOUT_SECONDS, request, late=late)
+            await ui.within(RENAME_TIMEOUT_SECONDS, request, late=settle)
+            await settle(None)
         except (discord.HTTPException, TimeoutError):
             log.warning("could not tighten locked room %s", room.id, exc_info=True)
 

@@ -598,3 +598,21 @@ async def test_choosing_a_channel_checks_right_away(env):
     env.api.gifts = [gift()]
     await run_tick(env)
     assert len(channel.sent) == 1 and env.channel.sent == []
+
+
+async def test_failed_alert_leaves_a_wish_made_anew_alone(env):
+    wish(env)
+    env.api.now[GAME] = sale(50)
+    send = env.channel.send
+
+    async def failing(*args, **kwargs):
+        env.clock.advance(5)
+        env.store.conn.execute("DELETE FROM steam_wishes")
+        wish(env, price=sale(50))  # was told about the discount while wishing
+        raise error()
+
+    env.channel.send = failing
+    assert not await env.steam.check_sales(env.guild)
+    env.channel.send = send
+    await env.steam.check_sales(env.guild)
+    assert env.channel.sent == []
