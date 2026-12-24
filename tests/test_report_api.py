@@ -41,10 +41,10 @@ def test_ranking_escapes_names_and_limits_to_top_n():
     stats = MonthStats("2026-11", "complete", 0.0, 1.0, 0, totals=totals)
     r = ranking(stats, {12: "**굵게** @everyone"}, 10)
     assert len(r.lines) == 10
-    assert r.lines[0].startswith("**1.** \\*\\*굵게\\*\\*")
+    assert r.lines[0].startswith("🥇 \\*\\*굵게\\*\\*")
     assert "@​everyone" in r.lines[0]
     assert r.note is None
-    assert r.title == "2026년 11월 음성방 체류시간 TOP 10"
+    assert r.title == "2026년 11월 통화 시간 TOP 10"
 
 
 @pytest.fixture

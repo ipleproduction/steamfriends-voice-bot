@@ -38,6 +38,13 @@ def plain(text: str, limit: int = 100) -> str:
     return discord.utils.escape_markdown(clip(flat, limit))
 
 
+def who(guild: discord.Guild | None, user_id: int) -> str:
+    """A member's name for a card. Mentions that ping nobody show up as @unknown-user in
+    clients that have not loaded that member, so cards name people instead."""
+    member = guild.get_member(user_id) if guild is not None else None
+    return f"**{plain(member.display_name, 32)}**" if member else "나간 회원"
+
+
 def facts(*pairs: tuple[str, str]) -> str:
     """Short label and value pairs, one per line: '**정원** 4명'."""
     return "\n".join(f"**{label}**  {value}" for label, value in pairs)

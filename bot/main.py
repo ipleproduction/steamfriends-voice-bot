@@ -7,11 +7,13 @@ import io
 import logging
 import signal
 import time
+from typing import Iterable, Iterator
 
 import discord
 from aiohttp import web
 from discord import app_commands
 
+from . import ui
 from .announcer import ANNOUNCE_CHANNEL_KEY, Announcer, LookupUnavailable, PermanentSendError
 from .api import make_app
 from .callroom import CallRooms, MemberCount, RoomPanel, build_call_group
@@ -29,17 +31,20 @@ from .verify import SiteClient, Verifier, VerifyView, build_verify_group
 
 log = logging.getLogger("voicebot")
 
-EMBED_COLOR = 0x5865F2
 ANNOUNCE_RETRY_SECONDS = 600
 
 
-def ranking_embed(r: Ranking) -> discord.Embed:
-    description = "\n".join(r.lines)
-    if r.note:
-        description += f"\n\n*{r.note}*"
-    embed = discord.Embed(title=r.title, description=description, color=EMBED_COLOR)
-    embed.set_footer(text=r.footer)
-    return embed
+def ranking_card(r: Ranking) -> ui.Card:
+    blocks = ["\n".join(r.lines)] + ([f"*{r.note}*"] if r.note else [])
+    return ui.card(f"🏆 {r.title}", "", *blocks, footer=r.footer)
+
+
+def texts(components: Iterable[object]) -> Iterator[str]:
+    """Every text in the cards of a received message."""
+    for component in components:
+        if isinstance(component, discord.TextDisplay):
+            yield component.content
+        yield from texts(getattr(component, "children", ()))
 
 
 class DiscordPoster:
@@ -57,9 +62,7 @@ class DiscordPoster:
     async def send(self, channel_id: int, ranking: Ranking) -> int:
         try:
             channel = await self._channel(channel_id)
-            message = await channel.send(
-                embed=ranking_embed(ranking), allowed_mentions=discord.AllowedMentions.none()
-            )
+            message = await ui.post(channel, ranking_card(ranking))
         except (discord.NotFound, discord.Forbidden, RuntimeError) as exc:
             raise PermanentSendError(str(exc)) from exc
         # discord.py re-POSTs on 5xx; if Discord had already created the first
@@ -91,10 +94,10 @@ class DiscordPoster:
         async for message in channel.history(limit=200):
             if me is None or message.author.id != me.id:
                 continue
-            for embed in message.embeds:
-                if embed.footer and embed.footer.text and marker in embed.footer.text:
-                    found.append(message)
-                    break
+            # Posts made before the cards carry the marker in an embed footer.
+            footers = [embed.footer.text or "" for embed in message.embeds]
+            if any(marker in text for text in (*footers, *texts(message.components))):
+                found.append(message)
         return sorted(found, key=lambda m: m.id)
 
 
@@ -525,7 +528,7 @@ def build_group(bot: VoiceBot) -> app_commands.Group:
             return
         stats = bot.service.month_stats(resolved)
         await interaction.response.send_message(
-            embed=ranking_embed(bot.build_ranking(stats)), ephemeral=True
+            view=ranking_card(bot.build_ranking(stats)), ephemeral=True
         )
 
     @group.command(name="상태", description="수집 상태와 설정")

@@ -62,8 +62,7 @@ class CallRooms(TempRooms):
         try:
             await ui.post(
                 room,
-                RoomPanel(self).show(member.id, room.name, limit=0, locked=False),
-                allowed_mentions=discord.AllowedMentions(users=[member]),
+                RoomPanel(self).show(ui.who(member.guild, member.id), room.name, limit=0, locked=False),
             )
         except discord.DiscordException:
             log.exception("could not post in call room %s", room.id)
@@ -83,7 +82,7 @@ class CallRooms(TempRooms):
         room = self.require_inside(interaction)
         host_id = self.rooms()[room.id]
         if interaction.user.id != host_id and host_id in room.voice_states:
-            raise ui.Refusal(f"방 주인 <@{host_id}> 님만 바꿀 수 있어요.")
+            raise ui.Refusal(f"방 주인 {ui.who(room.guild, host_id)} 님만 바꿀 수 있어요.")
         return room
 
     # stored state -------------------------------------------------------
@@ -129,7 +128,7 @@ class CallRooms(TempRooms):
     async def refresh(self, message: discord.Message, room: discord.VoiceChannel, **known: object) -> None:
         """Redraw the panel. `known` holds values Discord has accepted but not echoed yet."""
         state = {"name": room.name, "limit": room.user_limit, **known}
-        panel = RoomPanel(self).show(self.rooms().get(room.id, 0), locked=self.locked(room.id), **state)
+        panel = RoomPanel(self).show(ui.who(room.guild, self.rooms().get(room.id, 0)), locked=self.locked(room.id), **state)
         await ui.redraw(message, panel)
 
 
@@ -220,9 +219,9 @@ class RoomPanel(ui.Card):
     def __init__(self, rooms: CallRooms) -> None:
         super().__init__()
         self.rooms = rooms
-        self.show(0, "", limit=0, locked=False)
+        self.show("", "", limit=0, locked=False)
 
-    def show(self, host_id: int, name: str, *, limit: int, locked: bool) -> "RoomPanel":
+    def show(self, host: str, name: str, *, limit: int, locked: bool) -> "RoomPanel":
         lock = (
             ui.Press("열기", "callroom:lock", self.lock, emoji="🔓", style=discord.ButtonStyle.success)
             if locked
@@ -231,7 +230,7 @@ class RoomPanel(ui.Card):
         self.fill(
             ui.plain(name) or "통화방",
             ui.facts(
-                ("주인", f"<@{host_id}>"),
+                ("주인", host),
                 ("인원", "제한 없음" if not limit else f"최대 {limit}명"),
                 ("상태", "🔒 잠겨 있어요" if locked else "🔓 누구나 들어올 수 있어요"),
             ),
@@ -293,7 +292,7 @@ class RoomPanel(ui.Card):
         async def chosen(pick: discord.Interaction, member: discord.Member) -> None:
             await self.rooms.hand_over(self._still_host(pick, room), member)
             await self.rooms.refresh(panel, room)
-            await pick.edit_original_response(content=f"이제 {member.mention} 님이 방 주인이에요.", view=None)
+            await pick.edit_original_response(content=f"이제 {ui.who(room.guild, member.id)} 님이 방 주인이에요.", view=None)
 
         menu = PickMember(room, interaction.user.id, "새 방 주인", chosen)
         await interaction.response.send_message(view=menu, ephemeral=True)
@@ -304,7 +303,7 @@ class RoomPanel(ui.Card):
         async def chosen(pick: discord.Interaction, member: discord.Member) -> None:
             await self.rooms.remove(self._still_host(pick, room), member)
             await pick.edit_original_response(
-                content=f"{member.mention} 님을 내보냈어요. 이 방이 없어질 때까지 다시 못 들어와요.", view=None
+                content=f"{ui.who(room.guild, member.id)} 님을 내보냈어요. 이 방이 없어질 때까지 다시 못 들어와요.", view=None
             )
 
         menu = PickMember(room, interaction.user.id, "내보낼 사람", chosen)
@@ -376,8 +375,8 @@ class MemberCount:
 def previews() -> dict[str, ui.Card]:
     rooms = CallRooms.__new__(CallRooms)
     return {
-        "통화방": RoomPanel(rooms).show(1, "🎮ㅣ심심님의 통화방", limit=0, locked=False),
-        "통화방 잠김": RoomPanel(rooms).show(1, "발헤임 보스 잡는 방", limit=4, locked=True),
+        "통화방": RoomPanel(rooms).show("**심심**", "🎮ㅣ심심님의 통화방", limit=0, locked=False),
+        "통화방 잠김": RoomPanel(rooms).show("**지민**", "발헤임 보스 잡는 방", limit=4, locked=True),
     }
 
 

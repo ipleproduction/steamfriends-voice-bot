@@ -16,6 +16,8 @@ import aiohttp
 import discord
 from discord import app_commands
 
+from . import ui
+
 if TYPE_CHECKING:
     from .main import VoiceBot
 
@@ -181,38 +183,32 @@ class VerifyModal(discord.ui.Modal, title="스팀 프렌즈 인증"):
             await interaction.response.send_message(UNAVAILABLE, ephemeral=True)
 
 
-class VerifyView(discord.ui.View):
+class VerifyView(ui.Card):
     """Persistent: the button keeps working after the bot restarts."""
 
     def __init__(self, verifier: Verifier) -> None:
-        super().__init__(timeout=None)
+        super().__init__()
         self.verifier = verifier
+        button = ui.Press("인증하기", BUTTON_ID, self.start, emoji="🔑", style=discord.ButtonStyle.primary)
+        site = discord.ui.Button(label="사이트 열기", url=verifier.bot.cfg.site_url, emoji="🌐")
+        self.fill(
+            "🔑 스팀 프렌즈 인증",
+            "한 번만 하면 모든 방이 열려요.",
+            "**1.** 사이트에 로그인해요.\n"
+            "**2.** 마이페이지 → **디스코드 인증**에서 코드를 받아요.\n"
+            "**3.** 아래 **인증하기**를 누르고 코드와 카카오톡 닉네임을 넣어요.",
+            rows=(discord.ui.ActionRow(button, site),),
+            footer="서버 별명은 카카오톡 닉네임으로 바뀌어요. 안 되면 문의하기로 알려 주세요.",
+        )
 
-    @discord.ui.button(label="인증하기", style=discord.ButtonStyle.primary, custom_id=BUTTON_ID)
-    async def start(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+    async def start(self, interaction: discord.Interaction) -> None:
         member = interaction.user
         if not isinstance(member, discord.Member) or member.guild.id != self.verifier.bot.cfg.guild_id:
-            await interaction.response.send_message(UNAVAILABLE, ephemeral=True)
-            return
+            raise ui.Refusal(UNAVAILABLE)
         roles = self.verifier.roles(member.guild)
         if roles and all(role in member.roles for role in roles):
-            await interaction.response.send_message("이미 인증했어요. 다시 할 필요 없어요!", ephemeral=True)
-            return
+            raise ui.Refusal("이미 인증했어요. 다시 할 필요 없어요!")
         await interaction.response.send_modal(VerifyModal(self.verifier))
-
-
-def panel_embed(site_url: str) -> discord.Embed:
-    return discord.Embed(
-        title="스팀 프렌즈 인증",
-        description=(
-            f"1. [스팀 프렌즈 사이트]({site_url})에 로그인해요.\n"
-            "2. 마이페이지 → **디스코드 인증**에서 코드를 받아요.\n"
-            "3. 아래 **인증하기**를 누르고 코드와 카카오톡 닉네임을 넣어요.\n\n"
-            "한 번만 하면 모든 방이 열리고, 서버 별명도 카카오톡 닉네임으로 바뀌어요.\n"
-            "안 되면 문의하기로 알려 주세요."
-        ),
-        color=0x5865F2,
-    )
 
 
 def build_verify_group(verifier: Verifier) -> app_commands.Group:
@@ -245,7 +241,7 @@ def build_verify_group(verifier: Verifier) -> app_commands.Group:
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            await channel.send(embed=panel_embed(verifier.bot.cfg.site_url), view=VerifyView(verifier))
+            await ui.post(channel, VerifyView(verifier))
         except discord.Forbidden:
             await interaction.followup.send(
                 f"{channel.mention}에 글을 쓸 수 없어요. 봇에 메시지 보내기와 링크 첨부 권한을 주세요.", ephemeral=True

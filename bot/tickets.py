@@ -76,7 +76,7 @@ class Tickets:
         if ticket is None or ticket.get("card", True):
             return
         owner = discord.Object(ticket["owner"])
-        view = (OpenTicket if ticket["open"] else ClosedTicket)(self, owner.id)
+        view = (OpenTicket if ticket["open"] else ClosedTicket)(self, owner.id, ui.who(channel.guild, owner.id))
         # Only an open ticket pings: its owner cannot see a closed one.
         mentions = discord.AllowedMentions(users=[owner]) if ticket["open"] else ui.NO_MENTIONS
         try:
@@ -198,7 +198,7 @@ class Panel(ui.Card):
 
 
 class OpenTicket(ui.Card):
-    def __init__(self, tickets: Tickets, owner_id: int = 0) -> None:
+    def __init__(self, tickets: Tickets, owner_id: int = 0, name: str = "") -> None:
         super().__init__()
         self.tickets = tickets
         self.fill(
@@ -215,12 +215,12 @@ class OpenTicket(ui.Card):
 
 
 class ClosedTicket(ui.Card):
-    def __init__(self, tickets: Tickets, owner_id: int = 0) -> None:
+    def __init__(self, tickets: Tickets, owner_id: int = 0, name: str = "") -> None:
         super().__init__()
         self.tickets = tickets
         self.fill(
             "🔒 닫힌 문의",
-            f"<@{owner_id}> 님의 문의예요. 이제 관리자만 볼 수 있어요.",
+            f"{name} 님의 문의예요. 이제 관리자만 볼 수 있어요.",
             "🪪 신분증 사진이 있으면 확인한 뒤 꼭 지워 주세요.",
             color=ui.QUIET,
             rows=(
@@ -248,7 +248,7 @@ def previews() -> dict[str, ui.Card]:
     return {
         "문의 버튼": Panel(tickets),
         "문의 열림": OpenTicket(tickets, 1),
-        "문의 닫힘": ClosedTicket(tickets, 1),
+        "문의 닫힘": ClosedTicket(tickets, 1, "**심심**"),
     }
 
 

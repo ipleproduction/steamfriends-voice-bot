@@ -86,7 +86,7 @@ async def test_room_copies_category_permissions_and_is_counted(env, store):
     owner, room = await open_room(env)
     _, kw, _ = guild.created[0]
     assert kw["category"] == "game" and "overwrites" not in kw
-    assert owner.id in room.voice_states and f"<@{owner.id}>" in text_of(room.views[0])
+    assert owner.id in room.voice_states and "user1" in text_of(room.views[0])
     assert store.excluded_channels() == set()
 
 
@@ -250,7 +250,7 @@ async def test_handing_over_the_room(env):
     await RoomPanel(rooms).host(press)
     assert [o.value for o in press.menus[0].menu.options] == ["2"]
     await pick(press.menus[0], 1, room, 2)
-    assert rooms.rooms()[room.id] == 2 and "<@2>" in text_of(press.message.views[0])
+    assert rooms.rooms()[room.id] == 2 and "user2" in text_of(press.message.views[0])
     with pytest.raises(ui.Refusal, match="이제 방 주인이 아니"):
         await pick(press.menus[0], 1, room, 2)
 
@@ -333,3 +333,14 @@ async def test_count_is_renamed_only_on_change_and_not_too_often(counted, store,
     clock.now += 601
     await count.refresh(guild)
     assert channel.name == "👥 1 명 | 🤖 1 개"
+
+
+def test_ranking_card_is_found_again_by_its_marker():
+    from discord.components import _component_factory
+
+    from bot.main import ranking_card, texts
+    from bot.report import Ranking
+
+    card = ranking_card(Ranking("제목", ["🥇 가 · 1분"], "부분", "기준 · voice-ranking:2026-12"))
+    received = [_component_factory(c) for c in card.to_components()]
+    assert any("voice-ranking:2026-12" in t for t in texts(received))
