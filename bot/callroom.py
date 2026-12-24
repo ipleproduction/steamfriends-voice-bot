@@ -33,6 +33,7 @@ MAX_USER_LIMIT = 99
 NEEDED_PERMISSIONS = (
     ("view_channel", "채널 보기"),
     ("manage_channels", "채널 관리"),
+    ("manage_roles", "역할 관리"),
     ("move_members", "멤버 이동"),
     ("connect", "연결"),
     ("send_messages", "메시지 보내기"),
@@ -110,6 +111,31 @@ class CallRooms(TempRooms):
         await self.edit(room, user_limit=limit)
         self._set_locked(room.id, locked)
 
+    async def on_voice(
+        self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState
+    ) -> None:
+        left, entered = before.channel, after.channel  # `after` changes while waiting
+        await super().on_voice(member, before, after)
+        if left is not None and left != entered:
+            await self.keep_locked(left)
+
+    async def keep_locked(self, room: discord.VoiceChannel) -> None:
+        """A locked room is a full one, so take away the seat of whoever left."""
+        people = len(room.voice_states)
+        if room.id not in self.rooms() or not self.locked(room.id) or not 0 < people < room.user_limit:
+            return
+        try:
+            await self.edit(room, user_limit=people)
+        except (discord.HTTPException, ui.Refusal):
+            log.warning("could not tighten locked room %s", room.id, exc_info=True)
+
+    async def sweep(self, guild: discord.Guild) -> None:
+        await super().sweep(guild)
+        for room_id in self.rooms():
+            room = guild.get_channel(room_id)
+            if room is not None and not guild.unavailable:
+                await self.keep_locked(room)
+
     async def hand_over(self, room: discord.VoiceChannel, member: discord.Member) -> None:
         if member.id not in room.voice_states:
             raise ui.Refusal("그 사이에 방에서 나갔어요.")
@@ -119,6 +145,8 @@ class CallRooms(TempRooms):
 
     async def remove(self, room: discord.VoiceChannel, member: discord.Member) -> None:
         """Out of the room, and not back in for as long as it exists."""
+        if not room.permissions_for(room.guild.me).manage_roles:
+            raise ui.Refusal("봇에게 역할 관리 권한이 없어서 내보낼 수 없어요. 관리자에게 알려 주세요.")
         access = room.overwrites_for(member)
         access.update(connect=False)
         await room.set_permissions(member, overwrite=access, reason=self.reason)
@@ -231,8 +259,8 @@ class RoomPanel(ui.Card):
             ui.plain(name) or "통화방",
             ui.facts(
                 ("주인", host),
-                ("인원", "제한 없음" if not limit else f"최대 {limit}명"),
-                ("상태", "🔒 잠겨 있어요" if locked else "🔓 누구나 들어올 수 있어요"),
+                ("인원", "잠긴 동안 그대로" if locked else f"최대 {limit}명" if limit else "제한 없음"),
+                ("상태", "🔒 지금 있는 사람만 쓸 수 있어요" if locked else "🔓 누구나 들어올 수 있어요"),
             ),
             color=ui.WARN if locked else ui.GOOD,
             rows=(

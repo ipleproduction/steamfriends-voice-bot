@@ -392,6 +392,8 @@ class VoiceBot(discord.Client):
         if member == member.guild.me:
             await self.tts.on_voice(member, before, after)  # moved or disconnected
         if member.bot:
+            if before.channel is not None and before.channel != after.channel:
+                await self.call_rooms.keep_locked(before.channel)
             return
         self.store.upsert_name(member.id, member.display_name, time.time())
         self._sync(member.guild)

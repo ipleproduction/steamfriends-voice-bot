@@ -18,10 +18,12 @@ class CallGuild(Guild):
     def add(self, id, **kw):
         channel = super().add(id, **kw)
         channel.edits, channel.name, channel.user_limit = [], "old", 0
+        channel.permissions_for = lambda who: self.me.guild_permissions
 
         async def edit(reason, **changes):
             channel.edits.append(changes)
             channel.name = changes.get("name", channel.name)
+            channel.user_limit = changes.get("user_limit", channel.user_limit)
 
         channel.edit = edit
         return channel
@@ -167,11 +169,35 @@ async def test_lock_toggles_and_redraws(env):
     press = Interaction(1, room)
     await RoomPanel(rooms).lock(press)
     assert room.edits == [{"user_limit": 2}] and rooms.locked(room.id)
-    assert "최대 2명" in text_of(press.message.views[0]) and "잠겨" in text_of(press.message.views[0])
+    assert "지금 있는 사람만" in text_of(press.message.views[0])
     again = Interaction(1, room)
     await RoomPanel(rooms).lock(again)
     assert room.edits[1] == {"user_limit": 0} and not rooms.locked(room.id)
     assert "제한 없음" in text_of(again.message.views[0])
+
+
+async def test_leaving_a_locked_room_does_not_free_a_seat(env):
+    rooms, guild, _ = env
+    _, room = await open_room(env)
+    friend = Member(guild, 2)
+    friend.place(room)
+    await RoomPanel(rooms).lock(Interaction(1, room))
+    friend.place(None)
+    await rooms.on_voice(friend, state(room), state(None))
+    assert room.user_limit == 1 and rooms.locked(room.id)
+    await RoomPanel(rooms).lock(Interaction(1, room))
+    friend.place(room)
+    friend.place(None)
+    await rooms.on_voice(friend, state(room), state(None))
+    assert room.user_limit == 0
+
+
+async def test_removing_needs_the_role_permission(env):
+    rooms, guild, _ = env
+    _, room = await open_room(env)
+    guild.me.guild_permissions = discord.Permissions(manage_roles=False)
+    with pytest.raises(ui.Refusal, match="역할 관리"):
+        await rooms.remove(room, Member(guild, 2))
 
 
 async def test_setting_a_limit_ends_the_lock(env):
