@@ -550,6 +550,7 @@ class TTS:
         self._reading: Reading | None = None
         self._leaving: int | None = None  # the room being left because a member asked
         self._held = False  # between losing Discord and knowing again who is in voice
+        self._starting: set[asyncio.Task[None]] = set()
         self._lock = asyncio.Lock()  # held while joining, leaving or moving
 
     def views(self) -> list[discord.ui.LayoutView]:
@@ -787,12 +788,40 @@ class TTS:
                         f"지금은 {self._reading.room.mention}에서 읽고 있어요. 거기서 끝나면 다시 불러 주세요."
                     )
                 await self._close(self._reading, reason)
-            await self._forget_old_card()
-            reading = await self._join(room, time.time())
-            if not await self._post_card(reading, reading.room or room):
-                await self._close(reading, "gone")
-                raise ui.Refusal("방 채팅에 안내를 올리지 못해서 읽지 않았어요. 잠시 뒤 다시 불러 주세요.")
+            await self._start(room)
         return "읽어주기를 켰어요. 이 방 채팅에 글을 쓰면 읽어 드려요."
+
+    async def _start(self, room: discord.VoiceChannel) -> None:
+        """The caller holds the lock."""
+        await self._forget_old_card()
+        reading = await self._join(room, time.time())
+        if not await self._post_card(reading, reading.room or room):
+            await self._close(reading, "gone")
+            raise ui.Refusal("방 채팅에 안내를 올리지 못해서 읽지 않았어요. 잠시 뒤 다시 불러 주세요.")
+
+    async def _start_by_message(self, message: discord.Message) -> None:
+        """Writing in the reading channel is enough to be read. Messages written while the
+        bot is joining wait here for the lock, in order."""
+        try:
+            async with self._lock:
+                room = _room_of(message.author)
+                if room is None or self._held or self.bot.is_closed():
+                    return
+                if self._reading is not None and self._reading.ending() is not None:
+                    await self._close(self._reading, self._reading.ending() or "gone")
+                if self._reading is None:
+                    line = Line(message.author.id, "", "", room.id, message.channel)
+                    if not _may_hear(line, room):
+                        return
+                    await self._start(room)
+            self._read(message)
+        except ui.Refusal as refusal:
+            try:
+                await message.reply(str(refusal), delete_after=20, allowed_mentions=ui.NO_MENTIONS)
+            except NETWORK_ERRORS as exc:
+                log.warning("could not explain why reading did not start: %s", exc)
+        except Exception:
+            log.exception("could not start reading")
 
     async def _forget_old_card(self) -> None:
         record = self._take_record()
@@ -845,12 +874,22 @@ class TTS:
     # events -------------------------------------------------------------
 
     def on_message(self, message: discord.Message) -> None:
-        reading = self._reading
-        if reading is None or not reading.open or message.guild is None:
-            return
-        if message.author.bot or message.webhook_id is not None:
+        if message.guild is None or message.author.bot or message.webhook_id is not None:
             return
         if message.type not in (discord.MessageType.default, discord.MessageType.reply):
+            return
+        if message.channel.id == self.channel_id() and (self._reading is None or self._lock.locked()):
+            if message_text(message) and not message.content.lstrip().startswith((".", "/")):
+                if _room_of(message.author) is not None:
+                    task = asyncio.create_task(self._start_by_message(message))
+                    self._starting.add(task)
+                    task.add_done_callback(self._starting.discard)
+            return
+        self._read(message)
+
+    def _read(self, message: discord.Message) -> None:
+        reading = self._reading
+        if reading is None or not reading.open:
             return
         channel, room = message.channel, reading.room
         in_room_chat = channel.id == room.id
@@ -971,7 +1010,7 @@ class TTS:
         await self._source_changed()
         await ui.reply(
             interaction,
-            f"읽어주는 방에 있는 사람이 {channel.mention}에 쓴 글도 읽어요.\n"
+            f"음성방에 있는 사람이 {channel.mention}에 글을 쓰면 저절로 읽기 시작해요.\n"
             "그 채널을 못 보는 사람이 방에 있으면 읽지 않아요.",
         )
 

@@ -901,3 +901,41 @@ async def test_moved_while_discord_was_unreachable(env):
     del env.room.voice_states[BOT]  # the fresh voice states have the bot elsewhere
     await env.tts.on_reconnect(env.guild)
     assert env.tts._reading is None and env.guild.voice_client is None
+
+
+async def test_writing_in_the_reading_channel_starts_reading(env):
+    env.store.set_setting(CHANNEL_KEY, "3")
+    source = Room(env.guild, 3)
+    for text in (".조용히", "/명령", "||가림||"):
+        env.tts.on_message(message(env.member, source, text))
+    env.tts.on_message(message(Member(env.guild, 12), source, "방에 없는 사람"))
+    env.tts.on_message(message(env.member, env.room, "방 채팅은 켜야 읽음"))
+    await asyncio.sleep(0.03)
+    assert env.tts._reading is None
+    for text in ("하나", "둘", "셋"):
+        env.tts.on_message(message(env.member, source, text))
+    await until(lambda: env.guild.voice_client and len(env.guild.voice_client.played) == 3)
+    assert [text.split()[-1] for text in env.guild.voice_client.played] == ["하나", "둘", "셋"]
+    assert len(env.room.sent) == 1
+
+
+async def test_writing_does_not_start_where_somebody_cannot_see_the_channel(env):
+    env.store.set_setting(CHANNEL_KEY, "3")
+    source = Room(env.guild, 3)
+    Member(env.guild, 11).place(env.room)
+    source.hidden_from = {11}
+    env.tts.on_message(message(env.member, source, "하나"))
+    await asyncio.sleep(0.03)
+    assert env.tts._reading is None and env.guild.voice_client is None
+
+
+async def test_writer_learns_why_reading_did_not_start(env):
+    env.store.set_setting(CHANNEL_KEY, "3")
+    env.room.connect_error, said = asyncio.TimeoutError(), []
+
+    async def reply(text, **options):
+        said.append(text)
+
+    env.tts.on_message(message(env.member, Room(env.guild, 3), "하나", reply=reply))
+    await until(lambda: said)
+    assert "들어가지 못했어요" in said[0] and env.tts._reading is None
