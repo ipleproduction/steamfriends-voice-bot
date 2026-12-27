@@ -298,6 +298,7 @@ def test_audit_lines():
     assert "추방" in kick and "<@9>" in kick and "광고" in kick
     roles = audit_text(entry(A.member_role_update, after={"roles": [discord.Object(5)]}, before={"roles": []}))
     assert "+ <@&5>" in roles
+    assert "<@77>" in audit_text(entry(A.kick, target=discord.Object(77)))
     until = discord.utils.utcnow()
     muted = audit_text(entry(A.member_update, before={"timed_out_until": None}, after={"timed_out_until": until}))
     assert muted.startswith("**타임아웃**") and str(int(until.timestamp())) in muted

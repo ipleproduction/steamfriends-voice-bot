@@ -66,6 +66,8 @@ def audit_text(entry: discord.AuditLogEntry) -> str | None:
     before, after = entry.changes.before, entry.changes.after
     name = getattr(entry.target, "name", None) or getattr(before, "name", None)
     target = getattr(entry.target, "mention", None) or name or "알 수 없음"
+    if entry.action in (Action.kick, Action.ban, Action.unban) and target == "알 수 없음" and entry.target:
+        target = f"<@{entry.target.id}>"  # already gone, so only the ID is known
     if entry.action in (Action.channel_delete, Action.role_delete):
         target = name or "알 수 없음"
     actor = entry.user.mention if entry.user else "알 수 없음"
