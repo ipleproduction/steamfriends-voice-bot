@@ -58,6 +58,11 @@ class TicketGuild(Guild):
         return channel
 
 
+class Log(list):
+    def add(self, text, color):
+        self.append(text)
+
+
 @pytest.fixture
 def env(store):
     guild = TicketGuild()
@@ -65,7 +70,7 @@ def env(store):
     async def fetch_user(id):
         return User(id)
 
-    return Tickets(types.SimpleNamespace(store=store, fetch_user=fetch_user)), guild, types.SimpleNamespace(category="etc")
+    return Tickets(types.SimpleNamespace(store=store, fetch_user=fetch_user, server_log=Log())), guild, types.SimpleNamespace(category="etc")
 
 
 async def test_opening_makes_a_private_numbered_channel(env, store):
@@ -191,3 +196,17 @@ async def test_buttons_survive_restarts(env):
 def test_previews_fit():
     for card in module.previews().values():
         assert card.to_components() and card.content_length() <= 4000
+
+
+async def test_the_server_log_tells_what_happened_to_a_ticket(env):
+    tickets, guild, member, channel = await opened(env)
+    boss, log = admin(guild), tickets.bot.server_log
+    await tickets.close(channel, member)
+    await tickets.reopen(channel, boss)
+    await tickets.close(channel, boss)
+    await tickets.delete(channel, boss)
+    assert [text.split("**")[1] for text in log] == [
+        "문의 열림", "문의 닫힘", "문의 다시 열림", "문의 닫힘", "문의 지움",
+    ]  # fmt: skip
+    assert all("<@1>" in text and channel.name in text for text in log)
+    assert "\n" not in log[1] and boss.mention in log[4]

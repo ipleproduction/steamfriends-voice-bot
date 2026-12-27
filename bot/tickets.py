@@ -17,6 +17,7 @@ import discord
 from discord import app_commands
 
 from . import ui
+from .serverlog import YELLOW
 
 if TYPE_CHECKING:
     from .main import VoiceBot
@@ -86,6 +87,13 @@ class Tickets:
             return
         self._put(channel.id, {**ticket, "card": True})
 
+    def _note(self, label: str, channel: discord.TextChannel, owner_id: int, by: discord.Member) -> None:
+        """What happened, never what was said."""
+        text = f"**{label}** {channel.name} (문의한 사람: <@{owner_id}>)"
+        if by.id != owner_id:
+            text += f"\n한 사람: {by.mention}"
+        self.bot.server_log.add(text, YELLOW)
+
     async def open(self, member: discord.Member, panel: discord.TextChannel) -> str:
         async with self._lock:
             guild = member.guild
@@ -116,6 +124,7 @@ class Tickets:
             with self.store.transaction():
                 self.store.set_setting(NUMBER_KEY, str(number))
                 self._set(channel.id, member.id, True)
+            self._note("문의 열림", channel, member.id, member)
             await self._post_card(channel)
         return f"문의방을 만들었어요: {channel.mention}"
 
@@ -139,6 +148,7 @@ class Tickets:
                 log.exception("could not close ticket %s", channel.id)
                 raise ui.Refusal("문의를 닫지 못했어요. 잠시 뒤 다시 눌러 주세요.") from None
             self._set(channel.id, ticket["owner"], False)
+            self._note("문의 닫힘", channel, ticket["owner"], by)
             await self._post_card(channel)
 
     def _require_closed(self, channel: discord.TextChannel, by: discord.Member) -> dict:
@@ -162,16 +172,18 @@ class Tickets:
                 log.exception("could not reopen ticket %s", channel.id)
                 raise ui.Refusal("문의를 다시 열지 못했어요.") from None
             self._set(channel.id, ticket["owner"], True)
+            self._note("문의 다시 열림", channel, ticket["owner"], by)
             await self._post_card(channel)
 
     async def delete(self, channel: discord.TextChannel, by: discord.Member) -> None:
         async with self._lock:
-            self._require_closed(channel, by)
+            ticket = self._require_closed(channel, by)
             try:
                 await channel.delete(reason=f"{REASON}: {by}")
             except discord.DiscordException:
                 log.exception("could not delete ticket %s", channel.id)
                 raise ui.Refusal("지우지 못했어요. 잠시 뒤 다시 눌러 주세요.") from None
+            self._note("문의 지움", channel, ticket["owner"], by)
             self.on_channel_delete(channel.id)
 
 
