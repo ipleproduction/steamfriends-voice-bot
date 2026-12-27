@@ -78,6 +78,12 @@ def audit_text(entry: discord.AuditLogEntry) -> str | None:
             old, new = getattr(before, key, None), getattr(after, key, None)
             if old != new and (old or key == "nick"):
                 details.append(f"{title}: {old or '없음'} → {new or '없음'}")
+        until, was = getattr(after, "timed_out_until", None), getattr(before, "timed_out_until", None)
+        if until is not None:
+            label = "타임아웃"
+            details.append(f"{discord.utils.format_dt(until, 'f')}까지")
+        elif was is not None:
+            label = "타임아웃 해제"
     if entry.reason:
         details.append(f"사유: {entry.reason}")
     return clip("\n".join([f"**{label}** {target} (한 사람: {actor})", *details]), TEXT_LIMIT)
