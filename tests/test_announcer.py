@@ -96,8 +96,8 @@ async def test_several_missed_months_are_posted_oldest_first(store):
     months = [(await announcer.run_once()).month for _ in range(3)]
     assert months == ["2026-11", "2026-12", "2026-12"]
     assert [title for _, title in poster.sent] == [
-        "2026년 11월 음성방 체류시간 TOP 10",
-        "2026년 12월 음성방 체류시간 TOP 10",
+        "2026년 11월 통화 시간 TOP 10",
+        "2026년 12월 통화 시간 TOP 10",
     ]
 
 
@@ -176,7 +176,7 @@ async def test_partial_month_title_says_so(store):
     store.set_setting(ANNOUNCE_CHANNEL_KEY, str(CHANNEL))
     announcer, poster, _ = make(store, kst(2026, 12, 1, 9, 0), coverage="partial")
     await announcer.run_once()
-    assert poster.sent == [(CHANNEL, "2026년 11월 음성방 체류시간 TOP 10 (부분 집계)")]
+    assert poster.sent == [(CHANNEL, "2026년 11월 통화 시간 TOP 10 (부분 집계)")]
 
 
 async def test_unreadable_channel_after_unclear_attempt_never_posts_twice(store):

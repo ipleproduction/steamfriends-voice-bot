@@ -14,6 +14,7 @@ from .config import KST
 from .stats import MonthStats
 
 ANNOUNCE_MARKER = "voice-ranking:"
+MEDALS = {1: "🥇", 2: "🥈", 3: "🥉"}
 CSV_COLUMNS = ("month", "discord_user_id", "display_name", "voice_seconds")
 
 
@@ -98,15 +99,16 @@ class Ranking:
 
 def ranking(stats: MonthStats, names: Mapping[int, str], top_n: int) -> Ranking:
     year, mon = stats.month.split("-")
-    title = f"{year}년 {int(mon)}월 음성방 체류시간 TOP {top_n}"
+    title = f"{year}년 {int(mon)}월 통화 시간 TOP {top_n}"
     if stats.coverage != "complete":
         title += " (부분 집계)"
     lines = []
     for rank, (uid, sec) in enumerate(stats.ranked()[:top_n], start=1):
         name = escape_mentions(escape_markdown(display_name(uid, names)))
-        lines.append(f"**{rank}.** {name} — {format_duration(sec)}")
+        place = MEDALS.get(rank, f"**{rank}.**")
+        lines.append(f"{place} {name} · {format_duration(sec)}")
     if not lines:
-        lines.append("이 달에는 집계된 음성방 이용 기록이 없어요.")
+        lines.append("이 달에는 통화 기록이 없어요.")
     return Ranking(
         title=title,
         lines=lines,
